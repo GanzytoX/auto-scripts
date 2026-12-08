@@ -92,6 +92,10 @@ function Invoke-PnpmOperation {
         'Corepack' {
             if (-not (Test-CommandAvailable corepack)) {
                 Write-ErrorMessage "This pnpm installation is managed by Corepack, but Corepack is unavailable."
+                Write-Host "Node.js 25 and newer no longer bundle Corepack, so the old pnpm shims next to node.exe are stale." -ForegroundColor $script:ColorMuted
+                Write-Host "To fix it, remove those shims (needs an Administrator shell) and reinstall pnpm:" -ForegroundColor $script:ColorMuted
+                Write-Host "  Remove-Item (Join-Path (Split-Path (Get-Command node).Source) 'pnpm*'), (Join-Path (Split-Path (Get-Command node).Source) 'pnpx*') -Force" -ForegroundColor $script:ColorMuted
+                Write-Host "  .\win\manage-pnpm.ps1 -Install -InstallMethod Standalone" -ForegroundColor $script:ColorMuted
                 return $false
             }
             & corepack install --global "pnpm@$TargetVersion"
