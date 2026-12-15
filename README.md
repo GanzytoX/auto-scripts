@@ -22,14 +22,14 @@
 
 | Script                                                              | Description                                                                            |
 | :------------------------------------------------------------------ | :------------------------------------------------------------------------------------- |
-| 📋 [get_system_info.sh](mac/get_system_info.sh)                     | Hardware, display Hz, battery, disk, network, security, auto-detected dev tools. |
+| 📋 [get_system_info.sh](mac/get_system_info.sh)                     | Hardware, display Hz, battery, disk, network, security, auto-detected dev tools.       |
 | 🍺 [list_homebrew_inventory.sh](mac/list_homebrew_inventory.sh)     | Lists all Homebrew formulae, casks, taps, and services configured.                     |
 | 🧾 [list_installed_software.sh](mac/list_installed_software.sh)     | Audits macOS apps, Homebrew packages, PATH entries, executables, and package receipts. |
 | 🔄 [update_homebrew_packages.sh](mac/update_homebrew_packages.sh)   | Upgrades Homebrew (incl. self-updating casks), reports failures, auto-cleans.          |
-| 🟢 [manage_node_version.sh](mac/manage_node_version.sh)             | Updates Node.js via brew, pnpm, fnm, nvm, n, volta, asdf or mise, and verifies it. |
-| 🐍 [manage_python_version.sh](mac/manage_python_version.sh)         | Detects every Python install (brew, pyenv, uv, conda, Xcode...), EOL status, updates. |
+| 🟢 [manage_node_version.sh](mac/manage_node_version.sh)             | Updates Node.js via brew, pnpm, fnm, nvm, n, volta, asdf or mise, and verifies it.     |
+| 🐍 [manage_python_version.sh](mac/manage_python_version.sh)         | Detects every Python install (brew, pyenv, uv, conda, Xcode...), EOL status, updates.  |
 | 📦 [list_global_node_packages.sh](mac/list_global_node_packages.sh) | Audits global NPM and PNPM packages with versions and file paths.                      |
-| 🧹 [clean_residual_app_data.sh](mac/clean_residual_app_data.sh)     | Cleans orphaned app data, LaunchAgents, receipts, and general junk (never Downloads). |
+| 🧹 [clean_residual_app_data.sh](mac/clean_residual_app_data.sh)     | Cleans orphaned app data, LaunchAgents, receipts, and general junk (never Downloads).  |
 | ⚡ [manage_pnpm.sh](mac/manage_pnpm.sh)                             | Checks, updates, installs, or repairs PNPM safely.                                     |
 | 🧹 [manage_npm.sh](mac/manage_npm.sh)                               | Checks, updates, or repairs NPM isolated to its active release line.                   |
 
