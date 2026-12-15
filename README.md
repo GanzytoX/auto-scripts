@@ -75,7 +75,9 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
 ## 🚀 Usage Guide
 
-> 📌 **Note**: All scripts default to **Check / Audit mode**. No changes will be made to your system unless you explicitly specify update flags (`--update` / `-Update`).
+> 📌 **Note**: Scripts that modify your system always ask for confirmation first (`--yes` / `-Yes` to skip it). `manage_node_version`, `manage_python_version`, the cleanup scripts and the Windows application/driver scripts are read-only unless you pass an explicit flag (`--update` / `-Update` / `--clean` / `-Clean`); `manage_npm` and `manage_pnpm` (and their Windows versions) report and then **ask** before updating, so use `--check` / `-Check` for a strictly read-only run.
+>
+> 📌 **Exit codes**: `manage_node_version`, `manage_npm` and `manage_pnpm` (macOS and Windows) exit with **10** when an update is available in read-only mode, `0` when up to date, `1` on error and `2` on invalid usage. Update scripts that perform several operations (`clean_residual_app_data`, `update_homebrew_packages`, `manage-application-updates.ps1`) exit with `1` if any operation failed.
 
 ### 🍎 macOS Terminal Commands
 

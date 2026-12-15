@@ -80,14 +80,23 @@ if ! OUTDATED="$(brew outdated --verbose "${GREEDY_FLAG[@]}")"; then
 fi
 
 # Deprecated / disabled packages (they keep working until disabled, then break).
+# Prints the findings; returns 2 (with the reason on stdout) when the check itself could not run,
+# so "could not check" is never reported as "nothing deprecated".
 report_deprecated() {
-    command_exists python3 || return 0
-    local info
-    info="$(brew info --json=v2 --installed 2>&1)" || {
-        print -r -- "  Could not read installed package info: ${info//$'\n'/ | }"
-        return 0
+    if ! command_exists python3; then
+        print -r -- "python3 is required to read package metadata."
+        return 2
+    fi
+    local info err_file parsed
+    err_file="$(mktemp -t brew-info)"
+    # stderr stays out of the JSON so brew warnings cannot corrupt the parse.
+    info="$(brew info --json=v2 --installed 2>"$err_file")" || {
+        print -r -- "Could not read installed package info: $(tr '\n' ' ' < "$err_file")"
+        rm -f "$err_file"
+        return 2
     }
-    print -r -- "$info" | python3 -c '
+    rm -f "$err_file"
+    parsed="$(print -r -- "$info" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 for kind in ("formulae", "casks"):
@@ -101,7 +110,12 @@ for kind in ("formulae", "casks"):
             when = p.get("disable_date")
             extra = "; will be disabled on " + when if when else ""
             print("DEPRECATED: " + name + " (" + str(reason) + extra + ")")
-' 2>&1 | sed 's/^/  /'
+' 2>&1)" || {
+        print -r -- "Could not parse installed package info: ${parsed//$'\n'/ | }"
+        return 2
+    }
+    [[ -n "$parsed" ]] && print -r -- "$parsed" | sed 's/^/  /'
+    return 0
 }
 
 if [[ -z "$OUTDATED" ]]; then
@@ -125,6 +139,8 @@ else
 
         # One package at a time so a failure names the exact package and its real error.
         UPGRADED=0
+        # Package list captured first so a failing `brew outdated` is reported, not silently "0 upgraded".
+        PENDING="$(brew outdated --quiet "${GREEDY_FLAG[@]}")" || log_failure "brew outdated" "package list" "exit status $?"
         LOG="$(mktemp -t brew-upgrade)"
         while IFS= read -r -u3 pkg; do
             [[ -z "$pkg" ]] && continue
@@ -135,7 +151,7 @@ else
             else
                 log_failure "brew upgrade" "$pkg" "$(grep -iE 'error|failed|not permitted|denied' "$LOG" | tail -3)"
             fi
-        done 3< <(brew outdated --quiet "${GREEDY_FLAG[@]}")
+        done 3<<< "$PENDING"
         rm -f "$LOG"
         print_success "Upgraded $UPGRADED package(s)."
     fi
@@ -144,7 +160,10 @@ fi
 print
 print_info "Checking deprecated or disabled packages..."
 DEPRECATED_OUT="$(report_deprecated)"
-if [[ -n "$DEPRECATED_OUT" ]]; then
+DEPRECATED_STATUS=$?
+if (( DEPRECATED_STATUS != 0 )); then
+    print_warning "Deprecated/disabled check skipped: $DEPRECATED_OUT"
+elif [[ -n "$DEPRECATED_OUT" ]]; then
     print_warning "$DEPRECATED_OUT"
 else
     print_success "No deprecated or disabled packages installed."

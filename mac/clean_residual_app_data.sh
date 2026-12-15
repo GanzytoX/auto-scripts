@@ -823,6 +823,7 @@ if (( CLEAN_MODE )); then
         for f in "${FAIL_LOG[@]}"; do print -r -- "${RED}  - $f${NC}"; done
         print -r -- "${YELLOW}Failed items will show up again on the next audit.${NC}"
         print_warning "Cleanup finished WITH ERRORS."
+        exit 1
     else
         print_success "Cleanup operations completed."
     fi

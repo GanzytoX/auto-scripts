@@ -11,6 +11,7 @@ usage() {
     print -r -- "Usage: $SCRIPT_NAME [--check] [--yes]"
     print -r -- "  --check  Only report whether an update is available."
     print -r -- "  --yes    Confirm the update or repair non-interactively."
+    print -r -- "Exit status: 0 up to date or updated, 1 error, 2 usage, $EXIT_UPDATE_AVAILABLE update available (--check)."
 }
 
 while (( $# > 0 )); do
@@ -71,7 +72,7 @@ if [[ "$MANAGER" == "unknown" ]]; then
     esac
 fi
 
-if [[ "$MANAGER" == "unknown" && (( NPM_WORKS == 0 )) ]]; then
+if [[ "$MANAGER" == "unknown" ]] && (( NPM_WORKS == 0 )); then
     MANAGER="npm"
 fi
 
@@ -89,7 +90,15 @@ if ! REGISTRY_JSON="$(fetch_url 'https://registry.npmjs.org/npm/latest')"; then
     exit 1
 fi
 
-LATEST_VERSION="$(print -rn -- "$REGISTRY_JSON" | sed -nE 's/.*"version"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p')"
+# Parse the JSON properly (never regex over it).
+if command_exists jq; then
+    LATEST_VERSION="$(print -rn -- "$REGISTRY_JSON" | jq -r '.version // empty' 2>/dev/null)"
+elif command_exists python3; then
+    LATEST_VERSION="$(print -rn -- "$REGISTRY_JSON" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("version", ""))' 2>/dev/null)"
+else
+    print_error "jq or python3 is required to read the npm registry response."
+    exit 1
+fi
 if ! is_valid_version "$LATEST_VERSION"; then
     print_error "The npm registry returned an invalid npm version: ${LATEST_VERSION:-<empty>}"
     exit 1
@@ -107,7 +116,7 @@ if (( CHECK_ONLY )); then
     else
         print_warning "npm needs to be repaired. Latest available version: $LATEST_VERSION"
     fi
-    exit 0
+    exit $EXIT_UPDATE_AVAILABLE
 fi
 
 if [[ "$MANAGER" == "unknown" ]]; then
