@@ -38,6 +38,25 @@ function Add-Failure {
     Write-ErrorMessage "  FAILED: $Message"
 }
 
+# Runs winget in a UAC-elevated window and returns its exit code. The window stays open
+# until Enter is pressed so the user can read the result.
+function Invoke-ElevatedWinget {
+    param([Parameter(Mandatory)][string[]]$WingetArguments)
+
+    $powerShellPath = (Get-Process -Id $PID).Path
+    $command = "winget $($WingetArguments -join ' '); `$code = `$LASTEXITCODE; Read-Host 'Press Enter to close this window'; exit `$code"
+    $processArguments = @('-NoProfile', '-Command', ('"{0}"' -f ($command -replace '"', '\"')))
+
+    try {
+        $process = Start-Process -FilePath $powerShellPath -ArgumentList $processArguments -Verb RunAs -Wait -PassThru -ErrorAction Stop
+        return $process.ExitCode
+    }
+    catch {
+        Write-ErrorMessage "Administrator elevation failed or was cancelled: $($_.Exception.Message)"
+        return 1
+    }
+}
+
 # Returns outdated global packages for npm or pnpm as Name/Current/Latest objects.
 function Get-GlobalPackageUpdates {
     param([Parameter(Mandatory)][ValidateSet('npm', 'pnpm')][string]$Manager)
@@ -182,7 +201,21 @@ if ($wingetState -in @('available', 'error') -and
         Write-Success "Winget updates completed."
     }
     else {
-        Add-Failure "winget upgrade --all exited with code $exitCode"
+        $retried = $false
+        if (-not (Test-IsAdministrator) -and
+            (Confirm-Action -Prompt "Some packages (for example Microsoft.WSL) may need Administrator privileges. Retry the pending updates in an elevated window?" -Yes:$Yes)) {
+            $retried = $true
+            $exitCode = Invoke-ElevatedWinget -WingetArguments $arguments
+        }
+
+        if ($retried -and ($exitCode -eq 0 -or $exitCode -eq $script:WingetNoApplicationsFound -or $exitCode -eq $script:WingetUpdateNotApplicable)) {
+            Write-Success "Winget updates completed in the elevated window."
+        }
+        else {
+            $reason = if ($exitCode -eq -1978335188) { ' (one or more package updates failed; see the winget output above)' } else { '' }
+            Add-Failure "winget upgrade --all exited with code $exitCode$reason"
+        }
+        Write-Host "Packages blocked by an installer-technology change need uninstall + install; PowerShell cannot update itself while running, so update it from another shell." -ForegroundColor $script:ColorMuted
     }
 }
 
