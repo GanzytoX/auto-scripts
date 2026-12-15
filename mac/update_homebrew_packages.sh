@@ -148,6 +148,10 @@ else
             brew upgrade "${GREEDY_FLAG[@]}" "$pkg" 2>&1 | tee "$LOG"
             if (( ${pipestatus[1]} == 0 )); then
                 (( UPGRADED++ ))
+            elif ! brew outdated --quiet "${GREEDY_FLAG[@]}" "$pkg" 2>/dev/null | grep -qxF "$pkg"; then
+                # brew exited non-zero (e.g. a retried download) but the package is no longer outdated.
+                (( UPGRADED++ ))
+                print_warning "  brew reported errors for $pkg, but it is now up to date: $(grep -iE 'error|failed' "$LOG" | tail -1)"
             else
                 log_failure "brew upgrade" "$pkg" "$(grep -iE 'error|failed|not permitted|denied' "$LOG" | tail -3)"
             fi
