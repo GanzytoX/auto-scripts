@@ -46,59 +46,54 @@ function Get-GlobalPackages {
         Write-Host "Global directory: $globalPath" -ForegroundColor $script:ColorMuted
     }
 
-    $errorFile = [IO.Path]::GetTempFileName()
-    try {
-        $jsonText = (& $Manager list --global --depth=0 --json 2>$errorFile | Out-String).Trim()
-        $queryExitCode = $LASTEXITCODE
-        $queryError = (Get-Content -LiteralPath $errorFile -Raw -ErrorAction SilentlyContinue | Out-String).Trim()
+    $query = Invoke-NativeCapture -Command $Manager -Arguments @('list', '--global', '--depth=0', '--json')
 
-        if (-not $jsonText) {
-            Write-ErrorMessage "$displayName did not return package information."
-            if ($queryError) { Write-Host $queryError -ForegroundColor $script:ColorError }
-            return $false
-        }
-
-        try {
-            $payload = $jsonText | ConvertFrom-Json -ErrorAction Stop
-        }
-        catch {
-            Write-ErrorMessage "$displayName returned invalid JSON: $($_.Exception.Message)"
-            if ($queryError) { Write-Host $queryError -ForegroundColor $script:ColorError }
-            return $false
-        }
-
-        if ($queryExitCode -ne 0 -and $queryError) {
-            Write-WarningMessage "$displayName completed with a warning: $queryError"
-        }
-
-        $packages = [System.Collections.Generic.List[object]]::new()
-        foreach ($root in @($payload)) {
-            $dependenciesProperty = $root.PSObject.Properties['dependencies']
-            if (-not $dependenciesProperty -or -not $dependenciesProperty.Value) { continue }
-            foreach ($property in $dependenciesProperty.Value.PSObject.Properties) {
-                $versionProperty = $property.Value.PSObject.Properties['version']
-                $version = if ($versionProperty -and $versionProperty.Value) { $versionProperty.Value } else { "unknown" }
-                $packages.Add([PSCustomObject]@{
-                    Package = $property.Name
-                    Version = $version
-                })
-            }
-        }
-
-        if ($packages.Count -eq 0) {
-            Write-WarningMessage "No global $displayName packages were found."
-        }
-        else {
-            $packages | Sort-Object Package | Format-Table -AutoSize | Out-Host
-            Write-Success "Total $displayName packages: $($packages.Count)"
-        }
-
+    if (-not $query.Output) {
+        Write-ErrorMessage "$displayName did not return package information."
+        if ($query.Error) { Write-Host $query.Error -ForegroundColor $script:ColorError }
         Write-Host ""
-        return $true
+        return $false
     }
-    finally {
-        Remove-Item -LiteralPath $errorFile -Force -ErrorAction SilentlyContinue
+
+    try {
+        $payload = $query.Output | ConvertFrom-Json -ErrorAction Stop
     }
+    catch {
+        Write-ErrorMessage "$displayName returned invalid JSON: $($_.Exception.Message)"
+        if ($query.Error) { Write-Host $query.Error -ForegroundColor $script:ColorError }
+        Write-Host ""
+        return $false
+    }
+
+    # npm exits non-zero for extraneous/invalid packages while still returning valid JSON.
+    if ($query.ExitCode -ne 0 -and $query.Error) {
+        Write-WarningMessage "$displayName completed with a warning: $($query.Error)"
+    }
+
+    $byName = [ordered]@{}
+    foreach ($root in @($payload)) {
+        $dependenciesProperty = $root.PSObject.Properties['dependencies']
+        if (-not $dependenciesProperty -or -not $dependenciesProperty.Value) { continue }
+        foreach ($property in $dependenciesProperty.Value.PSObject.Properties) {
+            $versionProperty = $property.Value.PSObject.Properties['version']
+            $version = if ($versionProperty -and $versionProperty.Value) { $versionProperty.Value } else { "unknown" }
+            $byName[$property.Name] = $version
+        }
+    }
+
+    if ($byName.Count -eq 0) {
+        Write-WarningMessage "No global $displayName packages were found."
+    }
+    else {
+        $byName.GetEnumerator() |
+            ForEach-Object { [PSCustomObject]@{ Package = $_.Key; Version = $_.Value } } |
+            Sort-Object Package |
+            Format-Table -AutoSize | Out-Host
+        Write-Success "Total $displayName packages: $($byName.Count)"
+    }
+
+    Write-Host ""
+    return $true
 }
 
 Write-Section "=== Global Node.js Packages ==="

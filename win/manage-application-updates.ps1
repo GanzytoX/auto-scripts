@@ -2,8 +2,9 @@
 .SYNOPSIS
     Checks and optionally installs Windows application updates.
 .DESCRIPTION
-    Uses Winget for desktop and Microsoft Store applications and npm for global
-    Node.js packages. The default mode is read-only.
+    Uses Winget for desktop and Microsoft Store applications, and npm/pnpm for global
+    Node.js packages. The default mode is read-only. npm and pnpm themselves are not
+    handled here: use manage-npm.ps1 and manage-pnpm.ps1 for them.
 #>
 
 [CmdletBinding()]
@@ -22,51 +23,70 @@ if ($Yes -and -not $Update) {
     exit 2
 }
 
-function Get-NpmGlobalUpdates {
-    if (-not (Test-CommandAvailable npm)) { return @() }
+# Winget exit codes (signed Int32 form of 0x8A15xxxx).
+$script:WingetNoApplicationsFound = -1978335212  # 0x8A150014: nothing matched (no upgrades available)
+$script:WingetUpdateNotApplicable = -1978335189  # 0x8A15002B: package skipped, not applicable
 
-    $errorFile = [IO.Path]::GetTempFileName()
+# Packages updated by their own dedicated scripts.
+$script:SelfManagedPackages = @('npm', 'pnpm', 'corepack')
+
+$script:FailLog = [System.Collections.Generic.List[string]]::new()
+
+function Add-Failure {
+    param([Parameter(Mandatory)][string]$Message)
+    $script:FailLog.Add($Message)
+    Write-ErrorMessage "  FAILED: $Message"
+}
+
+# Returns outdated global packages for npm or pnpm as Name/Current/Latest objects.
+function Get-GlobalPackageUpdates {
+    param([Parameter(Mandatory)][ValidateSet('npm', 'pnpm')][string]$Manager)
+
+    if (-not (Test-CommandAvailable $Manager)) { return @() }
+
+    $arguments = if ($Manager -eq 'npm') {
+        @('outdated', '--global', '--json')
+    }
+    else {
+        @('outdated', '--global', '--format', 'json')
+    }
+
+    # Both managers exit non-zero when updates are found, so the exit code is not an error signal.
+    $query = Invoke-NativeCapture -Command $Manager -Arguments $arguments
+    if (-not $query.Output) {
+        if ($query.ExitCode -ne 0 -and $query.Error) {
+            Write-WarningMessage "$Manager could not check global updates: $($query.Error)"
+        }
+        return @()
+    }
+
     try {
-        $jsonText = (& npm outdated --global --json 2>$errorFile | Out-String).Trim()
-        $nativeExitCode = $LASTEXITCODE
-        $errorText = (Get-Content -LiteralPath $errorFile -Raw -ErrorAction SilentlyContinue | Out-String).Trim()
-
-        # npm outdated returns a non-zero code when updates are found.
-        if (-not $jsonText) {
-            if ($nativeExitCode -ne 0 -and $errorText) {
-                Write-WarningMessage "npm could not check global updates: $errorText"
-            }
-            return @()
-        }
-
-        try {
-            $payload = $jsonText | ConvertFrom-Json -ErrorAction Stop
-        }
-        catch {
-            Write-WarningMessage "npm returned invalid update data: $($_.Exception.Message)"
-            return @()
-        }
-
-        $updates = [System.Collections.Generic.List[object]]::new()
-        foreach ($property in $payload.PSObject.Properties) {
-            $metadata = $property.Value
-            $currentProperty = $metadata.PSObject.Properties['current']
-            $latestProperty = $metadata.PSObject.Properties['latest']
-            if (-not $currentProperty -or -not $latestProperty) { continue }
-            if (-not $currentProperty.Value -or -not $latestProperty.Value) { continue }
-            if ([string]$currentProperty.Value -eq [string]$latestProperty.Value) { continue }
-
-            $updates.Add([PSCustomObject]@{
-                Name = $property.Name
-                Current = [string]$currentProperty.Value
-                Latest = [string]$latestProperty.Value
-            })
-        }
-        return @($updates)
+        $payload = $query.Output | ConvertFrom-Json -ErrorAction Stop
     }
-    finally {
-        Remove-Item -LiteralPath $errorFile -Force -ErrorAction SilentlyContinue
+    catch {
+        Write-WarningMessage "$Manager returned invalid update data: $($_.Exception.Message)"
+        return @()
     }
+
+    $updates = [System.Collections.Generic.List[object]]::new()
+    foreach ($property in $payload.PSObject.Properties) {
+        if ($property.Name -in $script:SelfManagedPackages) { continue }
+
+        $metadata = $property.Value
+        $currentProperty = $metadata.PSObject.Properties['current']
+        $latestProperty = $metadata.PSObject.Properties['latest']
+        if (-not $currentProperty -or -not $latestProperty) { continue }
+        if (-not $currentProperty.Value -or -not $latestProperty.Value) { continue }
+        if ([string]$currentProperty.Value -eq [string]$latestProperty.Value) { continue }
+
+        $updates.Add([PSCustomObject]@{
+            Manager = $Manager
+            Name    = $property.Name
+            Current = [string]$currentProperty.Value
+            Latest  = [string]$latestProperty.Value
+        })
+    }
+    return @($updates)
 }
 
 function Show-WingetInventory {
@@ -76,17 +96,18 @@ function Show-WingetInventory {
     }
 
     Write-Section "--- Installed applications reported by Winget ---"
-    & winget list --accept-source-agreements --disable-interactivity
+    & winget list --accept-source-agreements --disable-interactivity | Out-Host
     if ($LASTEXITCODE -ne 0) {
         Write-WarningMessage "Winget inventory exited with code $LASTEXITCODE."
     }
     Write-Host ""
 }
 
+# Returns 'unavailable', 'none', 'available' or 'error'.
 function Show-WingetUpdates {
     if (-not (Test-CommandAvailable winget)) {
         Write-WarningMessage "Winget is unavailable; desktop and Store updates cannot be checked."
-        return $false
+        return 'unavailable'
     }
 
     $arguments = @('list', '--upgrade-available', '--accept-source-agreements', '--disable-interactivity')
@@ -94,11 +115,16 @@ function Show-WingetUpdates {
 
     Write-Section "--- Winget and Microsoft Store updates ---"
     & winget @arguments | Out-Host
-    if ($LASTEXITCODE -ne 0) {
-        Write-WarningMessage "Winget update discovery exited with code $LASTEXITCODE. The output above may simply indicate that no upgrades are available."
-    }
+    $exitCode = $LASTEXITCODE
     Write-Host ""
-    return $true
+
+    if ($exitCode -eq 0) { return 'available' }
+    if ($exitCode -eq $script:WingetNoApplicationsFound) {
+        Write-Success "No Winget or Microsoft Store updates were found."
+        return 'none'
+    }
+    Write-WarningMessage "Winget update discovery exited with code $exitCode."
+    return 'error'
 }
 
 Write-Section "=== Windows Application Updates ==="
@@ -108,27 +134,34 @@ if ($Inventory) {
     Show-WingetInventory
     $globalPackageScript = Join-Path $PSScriptRoot 'list-global-node-packages.ps1'
     if (Test-Path -LiteralPath $globalPackageScript) {
-        & $globalPackageScript
+        $env:AUTO_SCRIPTS_NESTED = '1'
+        try { & $globalPackageScript }
+        finally { Remove-Item Env:\AUTO_SCRIPTS_NESTED -ErrorAction SilentlyContinue }
         Write-Host ""
     }
 }
 
-$wingetAvailable = Show-WingetUpdates
+$wingetState = Show-WingetUpdates
 
-Write-Section "--- Global npm updates ---"
-$npmUpdates = @(Get-NpmGlobalUpdates)
-if ($npmUpdates.Count -eq 0) {
-    if (Test-CommandAvailable npm) {
-        Write-Success "No global npm updates were found."
+$globalUpdates = [System.Collections.Generic.List[object]]::new()
+foreach ($manager in 'npm', 'pnpm') {
+    Write-Section "--- Global $manager updates ---"
+    if (-not (Test-CommandAvailable $manager)) {
+        Write-WarningMessage "$manager is not installed or is not available in PATH."
+        continue
     }
-    else {
-        Write-WarningMessage "npm is not installed or is not available in PATH."
+
+    $managerUpdates = @(Get-GlobalPackageUpdates -Manager $manager)
+    if ($managerUpdates.Count -eq 0) {
+        Write-Success "No global $manager updates were found."
+        continue
     }
+
+    $managerUpdates | Format-Table Name, Current, Latest -AutoSize | Out-Host
+    Write-WarningMessage "$($managerUpdates.Count) global $manager update(s) are available."
+    foreach ($entry in $managerUpdates) { $globalUpdates.Add($entry) }
 }
-else {
-    $npmUpdates | Format-Table Name, Current, Latest -AutoSize
-    Write-WarningMessage "$($npmUpdates.Count) global npm update(s) are available."
-}
+Write-Host "npm and pnpm themselves are updated with manage-npm.ps1 and manage-pnpm.ps1." -ForegroundColor $script:ColorMuted
 
 if (-not $Update) {
     Write-Host ""
@@ -137,38 +170,47 @@ if (-not $Update) {
     exit 0
 }
 
-$failures = 0
-if ($wingetAvailable -and (Confirm-Action -Prompt "Install all available Winget and Store updates?" -Yes:$Yes)) {
+Write-Host ""
+if ($wingetState -in @('available', 'error') -and
+    (Confirm-Action -Prompt "Install all available Winget and Store updates?" -Yes:$Yes)) {
     $arguments = @('upgrade', '--all', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
     if ($IncludeUnknown) { $arguments += '--include-unknown' }
 
     & winget @arguments
-    if ($LASTEXITCODE -eq 0) {
-        Write-Success "Winget updates completed successfully."
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -eq 0 -or $exitCode -eq $script:WingetNoApplicationsFound -or $exitCode -eq $script:WingetUpdateNotApplicable) {
+        Write-Success "Winget updates completed."
     }
     else {
-        Write-ErrorMessage "Winget update exited with code $LASTEXITCODE."
-        $failures++
+        Add-Failure "winget upgrade --all exited with code $exitCode"
     }
 }
 
-foreach ($package in $npmUpdates) {
-    if (-not (Confirm-Action -Prompt "Update global npm package $($package.Name) from $($package.Current) to $($package.Latest)?" -Yes:$Yes)) {
+foreach ($package in $globalUpdates) {
+    if (-not (Confirm-Action -Prompt "Update global $($package.Manager) package $($package.Name) from $($package.Current) to $($package.Latest)?" -Yes:$Yes)) {
         continue
     }
 
-    & npm install --global "$($package.Name)@$($package.Latest)"
-    if ($LASTEXITCODE -eq 0) {
-        Write-Success "Updated npm package $($package.Name)."
+    if ($package.Manager -eq 'npm') {
+        & npm install --global "$($package.Name)@$($package.Latest)"
     }
     else {
-        Write-ErrorMessage "npm failed to update $($package.Name) with code $LASTEXITCODE."
-        $failures++
+        & pnpm add --global "$($package.Name)@$($package.Latest)"
+    }
+
+    if ($LASTEXITCODE -eq 0) {
+        Write-Success "Updated $($package.Manager) package $($package.Name)."
+    }
+    else {
+        Add-Failure "$($package.Manager) package $($package.Name) exited with code $LASTEXITCODE"
     }
 }
 
-if ($failures -gt 0) {
-    Write-ErrorMessage "$failures update operation(s) failed."
+Write-Host ""
+if ($script:FailLog.Count -gt 0) {
+    Write-ErrorMessage "=== $($script:FailLog.Count) operation(s) FAILED ==="
+    foreach ($entry in $script:FailLog) { Write-ErrorMessage "  - $entry" }
+    Write-WarningMessage "Failed packages will show up again as outdated on the next run."
     exit 1
 }
 

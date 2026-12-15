@@ -6,21 +6,20 @@ $script:ColorWarning = "Yellow"
 $script:ColorError = "Red"
 $script:ColorMuted = "DarkGray"
 
+# Exit status meaning "an update is available" (same value as EXIT_UPDATE_AVAILABLE in mac/lib/common.zsh).
+$script:ExitUpdateAvailable = 10
+
 function Initialize-ScriptEnvironment {
     [CmdletBinding()]
     param([switch]$Clear)
 
     [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
-    if ([Net.ServicePointManager]::SecurityProtocol -band [Net.SecurityProtocolType]::Tls12) {
-        # TLS 1.2 is already enabled.
-    }
-    else {
-        [Net.ServicePointManager]::SecurityProtocol =
-            [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    }
+    [Net.ServicePointManager]::SecurityProtocol =
+        [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-    if ($Clear -and $Host.Name -eq "ConsoleHost" -and -not [Console]::IsOutputRedirected) {
+    # A script launched by another script (AUTO_SCRIPTS_NESTED=1) must not wipe the caller's output.
+    if ($Clear -and -not $env:AUTO_SCRIPTS_NESTED -and $Host.Name -eq "ConsoleHost" -and -not [Console]::IsOutputRedirected) {
         Clear-Host
     }
 }
@@ -102,6 +101,45 @@ function Get-RemoteJson {
     )
 
     return (Invoke-RestMethod -Uri $Uri -TimeoutSec $TimeoutSec -ErrorAction Stop)
+}
+
+# True when $Path is $Root or lives inside it (separator-aware: C:\x\pnpm2 is NOT inside C:\x\pnpm).
+function Test-PathUnder {
+    [CmdletBinding()]
+    param(
+        [string]$Path,
+        [string]$Root
+    )
+
+    if (-not $Path -or -not $Root) { return $false }
+    try {
+        $fullPath = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+        $fullRoot = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+    }
+    catch { return $false }
+
+    return ($fullPath -ieq $fullRoot) -or $fullPath.StartsWith($fullRoot + '\', [StringComparison]::OrdinalIgnoreCase)
+}
+
+# Runs a native command capturing stdout, stderr and exit code separately.
+# Usage: $r = Invoke-NativeCapture npm @('list','--global','--json')
+function Invoke-NativeCapture {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Command,
+        [string[]]$Arguments = @()
+    )
+
+    $errorFile = [IO.Path]::GetTempFileName()
+    try {
+        $output = (& $Command @Arguments 2>$errorFile | Out-String).Trim()
+        $exitCode = $LASTEXITCODE
+        $errorText = (Get-Content -LiteralPath $errorFile -Raw -ErrorAction SilentlyContinue | Out-String).Trim()
+        return [PSCustomObject]@{ Output = $output; Error = $errorText; ExitCode = $exitCode }
+    }
+    finally {
+        Remove-Item -LiteralPath $errorFile -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Get-CommandPath {

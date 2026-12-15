@@ -60,17 +60,42 @@ function Test-IsReparsePoint {
     return [bool]($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)
 }
 
+# EnumerationOptions (fast native recursion) exists on PowerShell 7+ only.
+$script:HasEnumerationOptions = $null -ne ('System.IO.EnumerationOptions' -as [type])
+
 # Total size of a file or directory, never following junctions or symlinks.
+# With -Cutoff only files last written on or before that moment are counted.
 function Get-ItemSize {
-    param([Parameter(Mandatory)][IO.FileSystemInfo]$Item)
+    param(
+        [Parameter(Mandatory)][IO.FileSystemInfo]$Item,
+        [Nullable[datetime]]$Cutoff = $null
+    )
 
     if (Test-IsReparsePoint $Item) { return [int64]0 }
-    if ($Item -is [IO.FileInfo]) { return [int64]$Item.Length }
+    if ($Item -is [IO.FileInfo]) {
+        if ($null -ne $Cutoff -and $Item.LastWriteTime -gt $Cutoff) { return [int64]0 }
+        return [int64]$Item.Length
+    }
 
     $total = [int64]0
+    if ($script:HasEnumerationOptions) {
+        $options = [IO.EnumerationOptions]::new()
+        $options.RecurseSubdirectories = $true
+        $options.IgnoreInaccessible = $true
+        $options.AttributesToSkip = [IO.FileAttributes]::ReparsePoint
+        try {
+            foreach ($file in ([IO.DirectoryInfo]$Item).EnumerateFiles('*', $options)) {
+                if ($null -ne $Cutoff -and $file.LastWriteTime -gt $Cutoff) { continue }
+                $total += $file.Length
+            }
+        }
+        catch { }
+        return $total
+    }
+
     try {
         foreach ($child in $Item.EnumerateFileSystemInfos()) {
-            $total += Get-ItemSize $child
+            $total += Get-ItemSize -Item $child -Cutoff $Cutoff
         }
     }
     catch { }
@@ -131,9 +156,11 @@ function Get-JunkItems {
         }
         if (Test-IsReparsePoint $target) { continue }
 
+        # Directories are added whole; their age is applied per file later (a folder that is
+        # old can still hold files an app wrote a minute ago).
         try {
             foreach ($child in ([IO.DirectoryInfo]$target).EnumerateFileSystemInfos()) {
-                if ($MinAgeDays -gt 0 -and $child.LastWriteTime -gt $cutoff) { continue }
+                if ($child -is [IO.FileInfo] -and $MinAgeDays -gt 0 -and $child.LastWriteTime -gt $cutoff) { continue }
                 $items.Add($child)
             }
         }
@@ -161,10 +188,15 @@ function Add-DeleteFailure {
 function Remove-JunkItem {
     param(
         [Parameter(Mandatory)][IO.FileSystemInfo]$Item,
-        [Parameter(Mandatory)]$Result
+        [Parameter(Mandatory)]$Result,
+        [Nullable[datetime]]$Cutoff = $null
     )
 
+    # Too recent: leave it alone (not a failure).
+    if ($null -ne $Cutoff -and $Item -isnot [IO.DirectoryInfo] -and $Item.LastWriteTime -gt $Cutoff) { return }
+
     if (Test-IsReparsePoint $Item) {
+        if ($null -ne $Cutoff -and $Item.LastWriteTime -gt $Cutoff) { return }
         # Removes the link itself, never its target.
         try {
             if ($Item -is [IO.DirectoryInfo]) { [IO.Directory]::Delete($Item.FullName) }
@@ -185,11 +217,13 @@ function Remove-JunkItem {
         return
     }
 
+    $directoryTime = $Item.LastWriteTime
     $children = @()
     try { $children = @(([IO.DirectoryInfo]$Item).EnumerateFileSystemInfos()) } catch { }
-    foreach ($child in $children) { Remove-JunkItem -Item $child -Result $Result }
+    foreach ($child in $children) { Remove-JunkItem -Item $child -Result $Result -Cutoff $Cutoff }
 
-    # Succeeds only when the directory ended up empty.
+    # Succeeds only when the directory ended up empty; a recently touched one is kept.
+    if ($null -ne $Cutoff -and $directoryTime -gt $Cutoff) { return }
     try { [IO.Directory]::Delete($Item.FullName) } catch { }
 }
 
@@ -199,6 +233,28 @@ function Remove-JunkItem {
 
 $local = $env:LOCALAPPDATA
 $roaming = $env:APPDATA
+
+# Services are stopped only if they were running, and only those are started again afterwards.
+$script:StoppedServices = [System.Collections.Generic.List[string]]::new()
+
+function Stop-RunningServices {
+    param([Parameter(Mandatory)][string[]]$Names)
+    foreach ($name in $Names) {
+        $service = Get-Service -Name $name -ErrorAction SilentlyContinue
+        if ($service -and $service.Status -eq 'Running') {
+            Stop-Service -Name $name -Force -ErrorAction SilentlyContinue
+            $script:StoppedServices.Add($name)
+        }
+    }
+}
+
+function Restart-StoppedServices {
+    # Reverse order so dependents come back after the services they rely on.
+    for ($i = $script:StoppedServices.Count - 1; $i -ge 0; $i--) {
+        Start-Service -Name $script:StoppedServices[$i] -ErrorAction SilentlyContinue
+    }
+    $script:StoppedServices.Clear()
+}
 
 function New-Category {
     param(
@@ -240,14 +296,17 @@ $categories = @(
     (New-Category -Name 'Windows temp files (older than 1 day)' -MinAgeDays 1 -NeedsAdmin -Paths @("$env:SystemRoot\Temp")),
     (New-Category -Name 'Windows Update download cache' -NeedsAdmin `
         -Paths @("$env:SystemRoot\SoftwareDistribution\Download") `
-        -Before { foreach ($s in 'wuauserv', 'bits') { Stop-Service -Name $s -Force -ErrorAction SilentlyContinue } } `
-        -After  { foreach ($s in 'bits', 'wuauserv') { Start-Service -Name $s -ErrorAction SilentlyContinue } }),
+        -Before { Stop-RunningServices -Names 'wuauserv', 'bits' } `
+        -After  { Restart-StoppedServices }),
     (New-Category -Name 'Delivery Optimization cache' -NeedsAdmin `
-        -Paths @("$env:SystemRoot\ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache")),
-    (New-Category -Name 'Crash dumps and error reports' -Paths @(
+        -Paths @("$env:SystemRoot\ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache") `
+        -Before { Stop-RunningServices -Names 'DoSvc' } `
+        -After  { Restart-StoppedServices }),
+    (New-Category -Name 'Crash dumps and error reports (user)' -Paths @(
         "$local\CrashDumps",
         "$local\Microsoft\Windows\WER\ReportArchive",
-        "$local\Microsoft\Windows\WER\ReportQueue",
+        "$local\Microsoft\Windows\WER\ReportQueue")),
+    (New-Category -Name 'Crash dumps and error reports (system)' -NeedsAdmin -Paths @(
         "$env:ProgramData\Microsoft\Windows\WER\ReportArchive",
         "$env:ProgramData\Microsoft\Windows\WER\ReportQueue",
         "$env:SystemRoot\Minidump",
@@ -302,9 +361,12 @@ foreach ($category in $categories) {
     }
 
     $items = @(Get-JunkItems -Paths $category.Paths -MinAgeDays $category.MinAgeDays)
+    $categoryCutoff = if ($category.MinAgeDays -gt 0) { (Get-Date).AddDays(-$category.MinAgeDays) } else { $null }
     $size = [int64]0
-    foreach ($item in $items) { $size += Get-ItemSize $item }
+    foreach ($item in $items) { $size += Get-ItemSize -Item $item -Cutoff $categoryCutoff }
 
+    # Items with nothing deletable inside (all too recent) are not worth a "Cleaning..." step.
+    if ($size -le 0) { $items = @() }
     $plan.Add([PSCustomObject]@{ Category = $category; Items = $items; Size = $size })
     $grandTotal += $size
 
@@ -314,10 +376,16 @@ foreach ($category in $categories) {
 
 $recycleSize = [int64]0
 if ($IncludeRecycleBin) {
+    # Folder entries report no size through the shell, so measure the current user's bin on every fixed drive.
     try {
-        $shell = New-Object -ComObject Shell.Application
-        $bin = $shell.Namespace(10)
-        foreach ($entry in $bin.Items()) { $recycleSize += [int64]$entry.Size }
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        foreach ($drive in [IO.DriveInfo]::GetDrives()) {
+            if ($drive.DriveType -ne [IO.DriveType]::Fixed -or -not $drive.IsReady) { continue }
+            $binPath = Join-Path $drive.RootDirectory.FullName "`$Recycle.Bin\$sid"
+            if (Test-Path -LiteralPath $binPath) {
+                $recycleSize += Get-ItemSize -Item ([IO.DirectoryInfo]::new($binPath))
+            }
+        }
     }
     catch { }
     $grandTotal += $recycleSize
@@ -353,7 +421,28 @@ if (-not (Confirm-Action -Prompt "Delete the junk listed above?" -Yes:$Yes)) {
 
 # Apps that keep their cache files open while running.
 $lockingApps = 'chrome', 'msedge', 'brave', 'firefox', 'Code', 'Discord', 'slack', 'Teams', 'ms-teams', 'Spotify'
-$runningProcesses = @(Get-Process -Name $lockingApps -ErrorAction SilentlyContinue)
+
+# Process ids of this shell and everything that launched it (e.g. the VS Code or browser-hosted
+# terminal running this script). Those must never be closed or the script would kill itself.
+function Get-AncestorProcessIds {
+    $ids = [System.Collections.Generic.HashSet[int]]::new()
+    $current = $PID
+    for ($depth = 0; $depth -lt 32 -and $current -gt 0 -and $ids.Add($current); $depth++) {
+        $cim = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$current" -ErrorAction SilentlyContinue
+        if (-not $cim) { break }
+        $current = [int]$cim.ParentProcessId
+    }
+    return $ids
+}
+
+$ancestorIds = Get-AncestorProcessIds
+$allLocking = @(Get-Process -Name $lockingApps -ErrorAction SilentlyContinue)
+# Multi-process apps (VS Code, browsers): if any process of an app hosts this shell, leave the whole app alone.
+$protectedNames = @($allLocking | Where-Object { $ancestorIds.Contains($_.Id) } | Select-Object -ExpandProperty ProcessName -Unique | Sort-Object)
+$runningProcesses = @($allLocking | Where-Object { $_.ProcessName -notin $protectedNames })
+if ($protectedNames.Count -gt 0) {
+    Write-Host ("This script is running inside {0}, which will not be closed (its caches may stay locked)." -f ($protectedNames -join ', ')) -ForegroundColor $script:ColorMuted
+}
 $closedApps = @()
 if ($runningProcesses.Count -gt 0) {
     $runningNames = @($runningProcesses | Select-Object -ExpandProperty ProcessName -Unique | Sort-Object)
@@ -405,9 +494,10 @@ foreach ($entry in $plan) {
     $skippedBefore = $result.Skipped
     $deniedBefore = $result.Denied
 
+    $entryCutoff = if ($entry.Category.MinAgeDays -gt 0) { (Get-Date).AddDays(-$entry.Category.MinAgeDays) } else { $null }
     if ($entry.Category.Before) { & $entry.Category.Before }
     try {
-        foreach ($item in $entry.Items) { Remove-JunkItem -Item $item -Result $result }
+        foreach ($item in $entry.Items) { Remove-JunkItem -Item $item -Result $result -Cutoff $entryCutoff }
     }
     finally {
         if ($entry.Category.After) { & $entry.Category.After }
@@ -471,8 +561,8 @@ Write-Host ""
 if ($freed -gt 0) {
     Write-Success ("Deleted {0} of {1} found." -f (Format-Size $freed), (Format-Size $grandTotal))
 }
-else {
-    Write-Host "Nothing could be deleted: all the files found were in use." -ForegroundColor $script:ColorError
+elseif ($grandTotal -gt 0) {
+    Write-Host "Nothing could be deleted: all the files found were in use or protected." -ForegroundColor $script:ColorError
 }
 if ($skippedInUse -gt 0) {
     Write-Host ("{0} file(s) could not be deleted and were left in place." -f $skippedInUse) -ForegroundColor $script:ColorWarning
@@ -483,6 +573,7 @@ if ($skippedInUse -gt 0) {
         Write-Host "or exclude/pause the protection in your antivirus yourself and run again." -ForegroundColor $script:ColorMuted
     }
     $stillOpen = @(Get-Process -Name $lockingApps -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName -Unique | Sort-Object)
+    $stillOpen = @($stillOpen | Where-Object { $_ -notin $protectedNames })
     if ($stillOpen.Count -gt 0) {
         Write-Host ("Still running: {0}. Close them and run again, or use -CloseApps." -f ($stillOpen -join ', ')) -ForegroundColor $script:ColorMuted
     }

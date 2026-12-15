@@ -2,8 +2,10 @@
 .SYNOPSIS
     Displays Node.js environment details and optionally updates the active major line.
 .DESCRIPTION
-    The default mode is read-only. Use -Update to request the latest patch release
-    in the currently active Node.js major line.
+    The default mode is read-only (-Check is an explicit alias). It exits with 10 when a newer
+    patch of the active major line exists. Use -Update to install it with the detected manager;
+    -Yes confirms non-interactively and requires -Update.
+    Exit status: 0 up to date or updated, 1 error, 2 usage, 10 update available (read-only mode).
 #>
 
 [CmdletBinding()]
@@ -20,27 +22,33 @@ if ($Check -and $Update) {
     Write-ErrorMessage "-Check cannot be combined with -Update."
     exit 2
 }
-if ($Yes -and $Check) {
-    Write-ErrorMessage "-Yes cannot be combined with -Check."
+if ($Yes -and -not $Update) {
+    Write-ErrorMessage "-Yes can only be used together with -Update."
     exit 2
 }
 
 function Get-NodeEnvironment {
-    $nodeCommand = Get-Command node -ErrorAction SilentlyContinue
-    if (-not $nodeCommand) { return $null }
+    if (-not (Test-CommandAvailable node)) { return $null }
 
     $version = (& node --version 2>$null | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or -not $version) { return $null }
 
+    # One extra process launch instead of five.
+    $details = $null
+    $json = (& node -p "JSON.stringify({a:process.arch,p:process.platform,v8:process.versions.v8,uv:process.versions.uv,ssl:process.versions.openssl})" 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -eq 0 -and $json) {
+        try { $details = $json | ConvertFrom-Json -ErrorAction Stop } catch {}
+    }
+
     return [PSCustomObject]@{
-        Version = ConvertTo-VersionNumber $version
-        RawVersion = $version
-        Path = Get-CommandPath node
-        Architecture = (& node -p "process.arch" 2>$null | Out-String).Trim()
-        Platform = (& node -p "process.platform" 2>$null | Out-String).Trim()
-        V8 = (& node -p "process.versions.v8" 2>$null | Out-String).Trim()
-        Libuv = (& node -p "process.versions.uv" 2>$null | Out-String).Trim()
-        OpenSsl = (& node -p "process.versions.openssl" 2>$null | Out-String).Trim()
+        Version      = ConvertTo-VersionNumber $version
+        RawVersion   = $version
+        Path         = Get-CommandPath node
+        Architecture = if ($details) { $details.a } else { '' }
+        Platform     = if ($details) { $details.p } else { '' }
+        V8           = if ($details) { $details.v8 } else { '' }
+        Libuv        = if ($details) { $details.uv } else { '' }
+        OpenSsl      = if ($details) { $details.ssl } else { '' }
     }
 }
 
@@ -71,6 +79,13 @@ function Test-WingetVersionAvailable {
     return [bool]($output -match "(?m)^\s*$escapedVersion\s*$")
 }
 
+# Reloads PATH from the registry so a freshly installed node.exe is visible in this session.
+function Update-SessionPath {
+    $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    $user = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $env:Path = (@($machine, $user) | Where-Object { $_ }) -join ';'
+}
+
 function Invoke-OfficialNodeInstaller {
     param(
         [Parameter(Mandatory)][Version]$TargetVersion,
@@ -78,23 +93,44 @@ function Invoke-OfficialNodeInstaller {
     )
 
     $archString = switch ($Architecture) {
-        'x64'   { 'x64' }
         'arm64' { 'arm64' }
         'ia32'  { 'x86' }
         'x86'   { 'x86' }
         default { 'x64' }
     }
 
-    $downloadUrl = "https://nodejs.org/dist/v$TargetVersion/node-v$TargetVersion-$archString.msi"
-    $installerPath = Join-Path ([IO.Path]::GetTempPath()) ("node-v$TargetVersion-$archString-{0}.msi" -f [Guid]::NewGuid())
+    $fileName = "node-v$TargetVersion-$archString.msi"
+    $baseUrl = "https://nodejs.org/dist/v$TargetVersion"
+    $installerPath = Join-Path ([IO.Path]::GetTempPath()) ("{0}-{1}.msi" -f [IO.Path]::GetFileNameWithoutExtension($fileName), [Guid]::NewGuid())
 
     try {
-        Write-Host "Downloading Node.js v$TargetVersion installer from nodejs.org..." -ForegroundColor $script:ColorMuted
-        Invoke-WebRequest -Uri $downloadUrl -OutFile $installerPath -UseBasicParsing -TimeoutSec 120 -ErrorAction Stop
+        # The checksum list is fetched first so that nothing unverified is ever executed.
+        $sumsText = [string](Invoke-RestMethod -Uri "$baseUrl/SHASUMS256.txt" -TimeoutSec 20 -ErrorAction Stop)
+        $match = [Regex]::Match($sumsText, "(?m)^([0-9a-fA-F]{64})\s+\*?$([Regex]::Escape($fileName))\s*$")
+        if (-not $match.Success) {
+            Write-ErrorMessage "No published checksum was found for $fileName; refusing to run an unverified installer."
+            return $false
+        }
+        $expectedHash = $match.Groups[1].Value
 
-        Write-Host "Running Node.js installer..." -ForegroundColor $script:ColorMuted
-        $process = Start-Process -FilePath "msiexec.exe" -ArgumentList @('/i', "`"$installerPath`"", '/passive') -Wait -PassThru
-        return ($process.ExitCode -eq 0)
+        Write-Host "Downloading $fileName from nodejs.org..." -ForegroundColor $script:ColorMuted
+        Invoke-WebRequest -Uri "$baseUrl/$fileName" -OutFile $installerPath -UseBasicParsing -TimeoutSec 300 -ErrorAction Stop
+
+        $actualHash = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash
+        if ($actualHash -ine $expectedHash) {
+            Write-ErrorMessage "Checksum mismatch for $fileName (expected $expectedHash, got $actualHash). The installer was not run."
+            return $false
+        }
+
+        Write-Host "Checksum verified. Running Node.js installer..." -ForegroundColor $script:ColorMuted
+        $process = Start-Process -FilePath "msiexec.exe" -ArgumentList @('/i', "`"$installerPath`"", '/passive', '/norestart') -Wait -PassThru
+        switch ($process.ExitCode) {
+            0       { return $true }
+            3010    { Write-WarningMessage "Node.js was installed, but Windows needs a restart to finish."; return $true }
+            1641    { Write-WarningMessage "Node.js was installed and a restart was started by the installer."; return $true }
+            1602    { Write-WarningMessage "The installation was cancelled."; return $false }
+            default { Write-ErrorMessage "The Node.js installer exited with code $($process.ExitCode)."; return $false }
+        }
     }
     catch {
         Write-ErrorMessage "The Node.js MSI installer failed: $($_.Exception.Message)"
@@ -105,32 +141,28 @@ function Invoke-OfficialNodeInstaller {
     }
 }
 
+# Detects which tool owns the active node.exe. Winget is only queried (slow) when the
+# executable lives in the standard installer folder.
 function Get-NodeManager {
     param([Parameter(Mandatory)][string]$NodePath)
 
-    $fullPath = [IO.Path]::GetFullPath($NodePath)
+    $result = { param($name, $id) [PSCustomObject]@{ Name = $name; PackageId = $id } }
 
-    if ($env:PNPM_HOME -and $fullPath.StartsWith([IO.Path]::GetFullPath($env:PNPM_HOME), [StringComparison]::OrdinalIgnoreCase)) {
-        return [PSCustomObject]@{ Name = 'pnpm'; PackageId = $null }
-    }
-    if ($fullPath -match '(?i)[\\/]pnpm[\\/]') {
-        return [PSCustomObject]@{ Name = 'pnpm'; PackageId = $null }
-    }
-    if ($fullPath -match '(?i)[\\/]\.fnm[\\/]|fnm_multishells') {
-        return [PSCustomObject]@{ Name = 'fnm'; PackageId = $null }
-    }
-    if ($env:NVM_SYMLINK -and $fullPath.StartsWith([IO.Path]::GetFullPath($env:NVM_SYMLINK), [StringComparison]::OrdinalIgnoreCase)) {
-        return [PSCustomObject]@{ Name = 'nvm-windows'; PackageId = $null }
-    }
-    if ($env:VOLTA_HOME -and $fullPath.StartsWith([IO.Path]::GetFullPath($env:VOLTA_HOME), [StringComparison]::OrdinalIgnoreCase)) {
-        return [PSCustomObject]@{ Name = 'Volta'; PackageId = $null }
-    }
+    if ((Test-PathUnder $NodePath $env:PNPM_HOME) -or $NodePath -match '(?i)[\\/]pnpm[\\/]') { return & $result 'pnpm' $null }
+    if ($NodePath -match '(?i)[\\/]\.fnm[\\/]|fnm_multishells') { return & $result 'fnm' $null }
+    if ((Test-PathUnder $NodePath $env:NVM_SYMLINK) -or (Test-PathUnder $NodePath $env:NVM_HOME)) { return & $result 'nvm-windows' $null }
+    if (Test-PathUnder $NodePath $env:VOLTA_HOME) { return & $result 'Volta' $null }
+    if ($NodePath -match '(?i)[\\/]scoop[\\/]') { return & $result 'Scoop' $null }
+    if ($env:ChocolateyInstall -and (Test-PathUnder $NodePath $env:ChocolateyInstall)) { return & $result 'Chocolatey' $null }
 
-    $wingetId = Get-WingetNodePackageId
-    if ($wingetId) {
-        return [PSCustomObject]@{ Name = 'Winget'; PackageId = $wingetId }
+    foreach ($programRoot in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        if ($programRoot -and (Test-PathUnder $NodePath (Join-Path $programRoot 'nodejs'))) {
+            $wingetId = Get-WingetNodePackageId
+            if ($wingetId) { return & $result 'Winget' $wingetId }
+            return & $result 'Installer' $null
+        }
     }
-    return [PSCustomObject]@{ Name = 'Unknown'; PackageId = $null }
+    return & $result 'Unknown' $null
 }
 
 function Get-OptionalCommandVersion {
@@ -201,31 +233,46 @@ Write-Host "Latest LTS:          v$ltsRelease ($($latestLts.lts))" -ForegroundCo
 Write-Host "Latest Current:      v$currentRelease" -ForegroundColor $script:ColorPrimary
 Write-Host "Latest v$($environment.Version.Major) patch: v$targetVersion" -ForegroundColor $script:ColorMuted
 
+if ($ltsRelease.Major -gt $environment.Version.Major) {
+    Write-WarningMessage "A newer LTS line exists (v$($ltsRelease.Major)). This script only updates within v$($environment.Version.Major)."
+}
+
 if ($environment.Version -ge $targetVersion) {
     Write-Success "Node.js v$($environment.Version.Major) is already up to date."
     exit 0
 }
 
+# Winget may lag behind nodejs.org; fall back to the official (checksum-verified) MSI then.
 $useDirectInstaller = $false
-if ($manager.Name -eq 'Winget' -and $manager.PackageId) {
-    $wingetHasVersion = Test-WingetVersionAvailable -PackageId $manager.PackageId -Version "$targetVersion"
-    if (-not $wingetHasVersion) {
+if ($manager.Name -eq 'Installer') {
+    $useDirectInstaller = $true
+}
+elseif ($manager.Name -eq 'Winget' -and $manager.PackageId) {
+    if (-not (Test-WingetVersionAvailable -PackageId $manager.PackageId -Version "$targetVersion")) {
         Write-WarningMessage "Node.js v$targetVersion is available on nodejs.org, but is not yet available in Winget."
         $useDirectInstaller = $true
     }
 }
-elseif ($manager.Name -eq 'Unknown') {
-    $useDirectInstaller = $true
+
+if (-not $Update) {
+    Write-WarningMessage "A newer v$($environment.Version.Major) patch is available: $($environment.Version) -> $targetVersion"
+    Write-Host "Run this script with -Update to install it with the detected manager." -ForegroundColor $script:ColorMuted
+    exit $script:ExitUpdateAvailable
 }
 
-if ($Check) {
-    if ($useDirectInstaller) {
-        Write-WarningMessage "A newer patch is available on nodejs.org: $($environment.Version) -> $targetVersion (can be installed via official MSI installer)."
+switch ($manager.Name) {
+    'Unknown' {
+        Write-ErrorMessage "Node.js is not managed by a supported manager (path: $($environment.Path)); nothing was changed."
+        exit 1
     }
-    else {
-        Write-WarningMessage "A newer patch is available: $($environment.Version) -> $targetVersion"
+    'Scoop' {
+        Write-ErrorMessage "Node.js is managed by Scoop, which cannot pin a patch version. Run 'scoop update nodejs' yourself."
+        exit 1
     }
-    exit 0
+    'Chocolatey' {
+        Write-ErrorMessage "Node.js is managed by Chocolatey, which cannot pin a patch version. Run 'choco upgrade nodejs' (or nodejs-lts) yourself."
+        exit 1
+    }
 }
 
 $promptText = if ($useDirectInstaller) {
@@ -297,4 +344,18 @@ if (-not $updateSucceeded) {
     exit 1
 }
 
-Write-Success "Node.js $targetVersion was installed successfully. Open a new terminal if the active version has not changed yet."
+# Verify what is actually active now (PATH is reloaded so a new node.exe is visible).
+Update-SessionPath
+$activeText = if (Test-CommandAvailable node) { (& node --version 2>$null | Out-String).Trim() } else { '' }
+if ($activeText -eq "v$targetVersion") {
+    Write-Success "Node.js $targetVersion is now active."
+    exit 0
+}
+
+if ($manager.Name -in @('fnm', 'nvm-windows', 'Volta')) {
+    Write-WarningMessage "Node.js $targetVersion was installed, but this terminal still reports '$activeText'. Open a new terminal to use it."
+    exit 0
+}
+
+Write-ErrorMessage "Node.js $targetVersion was installed, but the active version is '$activeText'. Check your PATH and open a new terminal."
+exit 1

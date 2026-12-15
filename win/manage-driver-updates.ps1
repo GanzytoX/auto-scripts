@@ -33,10 +33,15 @@ if ($env:OS -ne 'Windows_NT') {
 
 function Start-ElevatedDriverManager {
     $powerShellPath = (Get-Process -Id $PID).Path
-    $arguments = @('-NoProfile', '-File', ('"{0}"' -f $PSCommandPath), '-Update')
-    if ($Yes) { $arguments += '-Yes' }
-    if ($ListDevices) { $arguments += '-ListDevices' }
-    if ($Restart) { $arguments += '-Restart' }
+    $scriptArguments = '-Update'
+    if ($Yes) { $scriptArguments += ' -Yes' }
+    if ($Restart) { $scriptArguments += ' -Restart' }
+
+    # The elevated window closes when the script ends, so keep it open until Enter is pressed
+    # (otherwise the user never sees the result) and still propagate the exit code.
+    $escapedPath = $PSCommandPath -replace "'", "''"
+    $command = "& '$escapedPath' $scriptArguments; `$code = `$LASTEXITCODE; Read-Host 'Press Enter to close this window'; exit `$code"
+    $arguments = @('-NoProfile', '-Command', ('"{0}"' -f ($command -replace '"', '\"')))
 
     try {
         $process = Start-Process -FilePath $powerShellPath -ArgumentList $arguments -Verb RunAs -Wait -PassThru -ErrorAction Stop
@@ -51,7 +56,8 @@ function Start-ElevatedDriverManager {
 function Get-DriverUpdates {
     $session = New-Object -ComObject Microsoft.Update.Session
     $searcher = $session.CreateUpdateSearcher()
-    $result = $searcher.Search("IsInstalled=0 and Type='Driver'")
+    # IsHidden=0: skip drivers the user (or Windows) deliberately hid, so they are not offered again.
+    $result = $searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Driver'")
 
     $updates = [System.Collections.Generic.List[object]]::new()
     for ($index = 0; $index -lt $result.Updates.Count; $index++) {
@@ -79,7 +85,7 @@ function Show-DeviceInventory {
 
     $devices |
         Select-Object @{N='Device'; E={ if ($_.FriendlyName) { $_.FriendlyName } else { $_.InstanceId } }}, Class, Status |
-        Format-Table -AutoSize
+        Format-Table -AutoSize | Out-Host
     Write-Success "Present devices detected: $($devices.Count)"
     Write-Host ""
 }
@@ -123,7 +129,7 @@ $displayUpdates = foreach ($driver in $driverUpdates) {
 }
 
 Write-WarningMessage "$($driverUpdates.Count) driver update(s) are available."
-$displayUpdates | Format-Table -AutoSize
+$displayUpdates | Format-Table -AutoSize | Out-Host
 
 if (-not $Update) {
     Write-Success "Driver check complete. No drivers were changed."
@@ -167,8 +173,13 @@ foreach ($driver in $driverUpdates) {
         $installer.Updates = $collection
         $installResult = $installer.Install()
 
-        if ($installResult.ResultCode -eq 2) {
-            Write-Success "Installed $($driver.Title)."
+        if ($installResult.ResultCode -in @(2, 3)) {
+            if ($installResult.ResultCode -eq 3) {
+                Write-WarningMessage "$($driver.Title) was installed with some errors."
+            }
+            else {
+                Write-Success "Installed $($driver.Title)."
+            }
             $installed++
         }
         else {

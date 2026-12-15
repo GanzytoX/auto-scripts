@@ -2,8 +2,10 @@
 .SYNOPSIS
     Checks, updates, installs, or repairs pnpm without mixing installation methods.
 .DESCRIPTION
-    The default mode is read-only. Use -Update for an existing installation or
-    -Install for a missing installation. -InstallMethod is only used with -Install.
+    -Check is read-only and exits with 10 when an update or repair is available.
+    Without -Check the script asks before updating (or repairing) an existing installation;
+    use -Install for a missing one. -InstallMethod is only used with -Install.
+    Exit status: 0 up to date or updated, 1 error, 2 usage, 10 update available (-Check).
 #>
 
 [CmdletBinding()]
@@ -36,15 +38,19 @@ function Get-PnpmInstallationMethod {
     $path = Get-CommandPath pnpm
     if (-not $path) { return 'None' }
 
-    $normalizedPath = [IO.Path]::GetFullPath($path)
-    if ($env:APPDATA -and $normalizedPath.StartsWith([IO.Path]::Combine($env:APPDATA, 'npm'), [StringComparison]::OrdinalIgnoreCase)) {
-        return 'Npm'
+    if (Test-PathUnder $path $env:PNPM_HOME) { return 'Standalone' }
+    if ($env:LOCALAPPDATA -and (Test-PathUnder $path (Join-Path $env:LOCALAPPDATA 'pnpm'))) { return 'Standalone' }
+    if ($path -match '(?i)[\\/]scoop[\\/]') { return 'Scoop' }
+
+    # The global npm prefix may be customised, so ask npm instead of assuming %APPDATA%\npm.
+    $npmPrefixes = [System.Collections.Generic.List[string]]::new()
+    if ($env:APPDATA) { $npmPrefixes.Add((Join-Path $env:APPDATA 'npm')) }
+    if (Test-CommandAvailable npm) {
+        $prefix = (& npm prefix --global 2>$null | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0 -and $prefix) { $npmPrefixes.Add($prefix) }
     }
-    if ($env:PNPM_HOME -and $normalizedPath.StartsWith([IO.Path]::GetFullPath($env:PNPM_HOME), [StringComparison]::OrdinalIgnoreCase)) {
-        return 'Standalone'
-    }
-    if ($env:LOCALAPPDATA -and $normalizedPath.StartsWith([IO.Path]::Combine($env:LOCALAPPDATA, 'pnpm'), [StringComparison]::OrdinalIgnoreCase)) {
-        return 'Standalone'
+    foreach ($prefix in $npmPrefixes) {
+        if (Test-PathUnder $path $prefix) { return 'Npm' }
     }
 
     if ([IO.Path]::GetExtension($path) -in @('.cmd', '.ps1')) {
@@ -87,6 +93,14 @@ function Invoke-PnpmOperation {
                 return $false
             }
             & npm install --global "pnpm@$TargetVersion"
+            return ($LASTEXITCODE -eq 0)
+        }
+        'Scoop' {
+            if (-not (Test-CommandAvailable scoop)) {
+                Write-ErrorMessage "This pnpm installation is managed by Scoop, but Scoop is unavailable."
+                return $false
+            }
+            & scoop update pnpm
             return ($LASTEXITCODE -eq 0)
         }
         'Corepack' {
@@ -163,19 +177,24 @@ if (-not $pnpmAvailable) {
     }
     $method = $InstallMethod
 }
-elseif (-not $pnpmWorks) {
-    if ($Check) {
-        Write-WarningMessage "pnpm is installed but not working. Latest available version: $latestVersion"
+else {
+    if ($Install) {
+        Write-WarningMessage "pnpm is already installed; -InstallMethod $InstallMethod is ignored and the existing method ($method) is used."
+    }
+    if (-not $pnpmWorks) {
+        if ($Check) {
+            Write-WarningMessage "pnpm is installed but not working. Latest available version: $latestVersion"
+            exit $script:ExitUpdateAvailable
+        }
+    }
+    elseif ($currentVersion -ge $latestVersion) {
+        Write-Success "pnpm is already up to date."
         exit 0
     }
-}
-elseif ($currentVersion -ge $latestVersion) {
-    Write-Success "pnpm is already up to date."
-    exit 0
-}
-elseif ($Check) {
-    Write-WarningMessage "A newer pnpm version is available: $currentVersion -> $latestVersion"
-    exit 0
+    elseif ($Check) {
+        Write-WarningMessage "A newer pnpm version is available: $currentVersion -> $latestVersion"
+        exit $script:ExitUpdateAvailable
+    }
 }
 
 if ($method -eq 'Unknown' -or $method -eq 'None') {
