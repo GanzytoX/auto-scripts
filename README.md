@@ -26,6 +26,7 @@
 | 🍺 [list_homebrew_inventory.sh](mac/list_homebrew_inventory.sh)     | Lists all Homebrew formulae, casks, taps, and services configured.                     |
 | 🧾 [list_installed_software.sh](mac/list_installed_software.sh)     | Audits macOS apps, Homebrew packages, PATH entries, executables, and package receipts. |
 | 🔄 [update_homebrew_packages.sh](mac/update_homebrew_packages.sh)   | Upgrades Homebrew (incl. self-updating casks), reports failures, auto-cleans.          |
+| 🧰 [update_standalone_tools.sh](mac/update_standalone_tools.sh)     | Updates tools installed outside Homebrew (codex, agy, rustup, uv tools).               |
 | 🟢 [manage_node_version.sh](mac/manage_node_version.sh)             | Updates Node.js via brew, pnpm, fnm, nvm, n, volta, asdf or mise, and verifies it.     |
 | 🐍 [manage_python_version.sh](mac/manage_python_version.sh)         | Detects every Python install (brew, pyenv, uv, conda, Xcode...), EOL status, updates.  |
 | 📦 [list_global_node_packages.sh](mac/list_global_node_packages.sh) | Audits global NPM and PNPM packages with versions and file paths.                      |
@@ -77,7 +78,7 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
 > 📌 **Note**: Scripts that modify your system always ask for confirmation first (`--yes` / `-Yes` to skip it). `manage_node_version`, `manage_python_version`, the cleanup scripts and the Windows application/driver scripts are read-only unless you pass an explicit flag (`--update` / `-Update` / `--clean` / `-Clean`); `manage_npm` and `manage_pnpm` (and their Windows versions) report and then **ask** before updating, so use `--check` / `-Check` for a strictly read-only run.
 >
-> 📌 **Exit codes**: `manage_node_version`, `manage_npm` and `manage_pnpm` (macOS and Windows) exit with **10** when an update is available in read-only mode, `0` when up to date, `1` on error and `2` on invalid usage. Update scripts that perform several operations (`clean_residual_app_data`, `update_homebrew_packages`, `manage-application-updates.ps1`) exit with `1` if any operation failed.
+> 📌 **Exit codes**: `manage_node_version`, `manage_npm` and `manage_pnpm` (macOS and Windows) exit with **10** when an update is available in read-only mode, `0` when up to date, `1` on error and `2` on invalid usage. Update scripts that perform several operations (`clean_residual_app_data`, `update_homebrew_packages`, `update_standalone_tools`, `manage-application-updates.ps1`) exit with `1` if any operation failed.
 
 ### 🍎 macOS Terminal Commands
 
@@ -131,6 +132,10 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 # Interactive Homebrew upgrade: greedy by default (--no-greedy to skip self-updating casks),
 # per-package failure report, deprecated-package warnings, automatic autoremove + cleanup
 ./mac/update_homebrew_packages.sh
+
+# Update tools installed outside Homebrew (codex, agy, rustup, uv tools)
+./mac/update_standalone_tools.sh --dry-run
+./mac/update_standalone_tools.sh --only codex --yes
 
 # Check Node.js and Python status (Read-only)
 ./mac/manage_node_version.sh
