@@ -36,15 +36,16 @@
 
 ### 🪟 Windows Tools (`win/`)
 
-| Script                                                                  | Description                                                                             |
-| :---------------------------------------------------------------------- | :-------------------------------------------------------------------------------------- |
-| 🛒 [manage-application-updates.ps1](win/manage-application-updates.ps1) | Consolidated Winget, Microsoft Store, and NPM app update check.                         |
-| 🚗 [manage-driver-updates.ps1](win/manage-driver-updates.ps1)           | Queries Windows Update COM API for outdated hardware drivers.                           |
-| 🟢 [manage-node-version.ps1](win/manage-node-version.ps1)               | Reports active Node.js release and updates via detected manager or official installer.  |
-| 📦 [list-global-node-packages.ps1](win/list-global-node-packages.ps1)   | Lists globally installed NPM and PNPM packages cleanly.                                 |
-| ⚡ [manage-pnpm.ps1](win/manage-pnpm.ps1)                               | Controls PNPM installation and updates without mixed methods.                           |
-| 🧹 [manage-npm.ps1](win/manage-npm.ps1)                                 | Inspects or updates NPM safely without elevation side-effects.                          |
-| 🗑️ [clean-system-junk.ps1](win/clean-system-junk.ps1)                   | Scans and removes temp files, caches and crash dumps to free space (scan-only default). |
+| Script                                                                  | Description                                                                                  |
+| :---------------------------------------------------------------------- | :------------------------------------------------------------------------------------------- |
+| 🛒 [manage-application-updates.ps1](win/manage-application-updates.ps1) | Consolidated Winget, Microsoft Store, and NPM app update check.                              |
+| 🚗 [manage-driver-updates.ps1](win/manage-driver-updates.ps1)           | Queries Windows Update COM API for outdated hardware drivers.                                |
+| 🟢 [manage-node-version.ps1](win/manage-node-version.ps1)               | Reports active Node.js release and updates via detected manager or official installer.       |
+| 📦 [list-global-node-packages.ps1](win/list-global-node-packages.ps1)   | Lists globally installed NPM and PNPM packages cleanly.                                      |
+| ⚡ [manage-pnpm.ps1](win/manage-pnpm.ps1)                               | Controls PNPM installation and updates without mixed methods.                                |
+| 🧹 [manage-npm.ps1](win/manage-npm.ps1)                                 | Inspects or updates NPM safely without elevation side-effects.                               |
+| 🗑️ [clean-system-junk.ps1](win/clean-system-junk.ps1)                   | Scans and removes temp files, caches and crash dumps to free space (scan-only default).      |
+| 🚀 [free-system-resources.ps1](win/free-system-resources.ps1)           | Explains what uses RAM/CPU and, opt-in, stops vendor bloat until reboot (read-only default). |
 
 ---
 
@@ -190,6 +191,9 @@ powershell -NoProfile -File .\win\manage-pnpm.ps1 -Check
 
 # Scan how much junk (temp, caches, crash dumps) could be freed; deletes nothing
 powershell -NoProfile -File .\win\clean-system-junk.ps1
+
+# Explain what consumes RAM/CPU (apps, svchost, startup items); changes nothing
+powershell -NoProfile -File .\win\free-system-resources.ps1
 ```
 
 </details>
@@ -223,6 +227,11 @@ powershell -NoProfile -File .\win\clean-system-junk.ps1 -Clean
 powershell -NoProfile -File .\win\clean-system-junk.ps1 -Clean -IncludeRecycleBin -Deep
 # Close browsers/apps that lock caches without asking (otherwise it asks)
 powershell -NoProfile -File .\win\clean-system-junk.ps1 -Clean -CloseApps
+
+# Free RAM/CPU until next reboot: stop Razer/Alienware/Dell services (prompts for UAC)
+powershell -NoProfile -File .\win\free-system-resources.ps1 -Free
+# Stop vendor services/processes without asking (user apps are still asked one by one)
+powershell -NoProfile -File .\win\free-system-resources.ps1 -Free -Yes
 ```
 
 **Run it from any folder** by adding a function to your PowerShell profile (once):

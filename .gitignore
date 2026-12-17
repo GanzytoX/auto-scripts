@@ -22,3 +22,24 @@ $RECYCLE.BIN/
 *.tmp
 *.temp
 *~
+
+# AI assistants
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+.cursor/
+.cursorrules
+.windsurf/
+.windsurfrules
+.aider*
+.continue/
+.codeium/
+.github/copilot-instructions.md
+.gemini/
+GEMINI.md
+AGENTS.md
+.agents/
+.clinerules
+.roo/
+.kiro/
+PLAN.md
