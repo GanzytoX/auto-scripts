@@ -336,7 +336,7 @@ TOOL_CATALOG=(
   "Containers & Cloud|stripe|version"         "Containers & Cloud|cloudflared|--version"
   "Containers & Cloud|tailscale|version"      "Containers & Cloud|ngrok|--version"
   "AI & Editors|claude|--version"             "AI & Editors|codex|--version"
-  "AI & Editors|gemini|--version"             "AI & Editors|ollama|--version"
+  "AI & Editors|agy|--version"                "AI & Editors|ollama|--version"
   "AI & Editors|code|--version"               "AI & Editors|cursor|--version"
   "AI & Editors|zed|--version"                "AI & Editors|nvim|--version"
   "AI & Editors|vim|--version"
@@ -414,14 +414,16 @@ typeset -A BREW_ALIAS=(ripgrep rg imagemagick magick awscli aws google-cloud-sdk
 
 BREW_FORMULAE=""; BREW_CASKS=""
 if command_exists brew; then
-    leaves="$(brew leaves --installed-on-request 2>&1)" || { print_warning "Warning: brew leaves failed: ${leaves//$'\n'/ | }"; leaves=""; }
+    brew_err="$(mktemp)"
+    leaves="$(brew leaves --installed-on-request 2>"$brew_err")" || { print_warning "Warning: brew leaves failed: $(tr '\n' ' ' <"$brew_err")"; leaves=""; }
     for leaf in ${(f)leaves}; do
-        base="${leaf%%@*}"; base="${leaf:t}"; base="${base%%@*}"
+        base="${leaf:t}"; base="${base%%@*}"
         [[ -n "${KNOWN_CMDS[$base]:-}" || -n "${KNOWN_CMDS[${BREW_ALIAS[$base]:-}]:-}" ]] && continue
         ver="$(brew list --versions "$leaf" 2>/dev/null | awk '{print $2}')"
         BREW_FORMULAE+="$leaf${ver:+ $ver}"$'\n'
     done
-    casks="$(brew list --cask --versions 2>&1)" || { print_warning "Warning: brew list --cask failed: ${casks//$'\n'/ | }"; casks=""; }
+    casks="$(brew list --cask --versions 2>"$brew_err")" || { print_warning "Warning: brew list --cask failed: $(tr '\n' ' ' <"$brew_err")"; casks=""; }
+    rm -f "$brew_err"
     BREW_CASKS="$(print -r -- "$casks" | awk 'NF {printf "%s %s\n", $1, $2}')"
 fi
 
@@ -431,6 +433,8 @@ for d in "$HOME/.local/bin" "$HOME/.cargo/bin" "$HOME/.bun/bin" "$HOME/go/bin" "
     [[ -d "$d" ]] || continue
     for f in "$d"/*(N-*:t); do
         [[ -n "${KNOWN_CMDS[$f]:-}" ]] && continue
+        # rustup proxies (cargo-fmt, rustfmt, rls, ...) are hardlinks of rustup, not separate tools
+        [[ -e "$HOME/.cargo/bin/rustup" && "$d/$f" -ef "$HOME/.cargo/bin/rustup" ]] && continue
         USER_BINS+="$f (${d/#$HOME/~})"$'\n'
     done
 done
