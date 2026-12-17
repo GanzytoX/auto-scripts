@@ -173,6 +173,12 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 # Consolidated Winget & Microsoft Store inventory check
 powershell -NoProfile -File .\win\manage-application-updates.ps1 -Inventory
 
+# List installed programs Winget cannot track (it can't update them)
+powershell -NoProfile -File .\win\manage-application-updates.ps1 -ShowUntracked
+
+# Skip apps with an unknown installed version (included by default)
+powershell -NoProfile -File .\win\manage-application-updates.ps1 -ExcludeUnknown
+
 # Query available driver updates via Windows Update COM API
 powershell -NoProfile -File .\win\manage-driver-updates.ps1 -ListDevices
 

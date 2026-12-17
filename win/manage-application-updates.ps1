@@ -5,6 +5,10 @@
     Uses Winget for desktop and Microsoft Store applications, and npm/pnpm for global
     Node.js packages. The default mode is read-only. npm and pnpm themselves are not
     handled here: use manage-npm.ps1 and manage-pnpm.ps1 for them.
+
+    The Winget catalog is refreshed before checking, and packages whose installed version
+    is unknown are included by default (use -ExcludeUnknown to skip them). -ShowUntracked
+    lists installed programs Winget cannot match to its catalog and so cannot update.
 #>
 
 [CmdletBinding()]
@@ -12,7 +16,9 @@ param(
     [switch]$Update,
     [switch]$Yes,
     [switch]$Inventory,
-    [switch]$IncludeUnknown
+    [switch]$IncludeUnknown,   # Kept for compatibility: including unknown versions is now the default.
+    [switch]$ExcludeUnknown,
+    [switch]$ShowUntracked
 )
 
 . "$PSScriptRoot\lib\common.ps1"
@@ -29,6 +35,8 @@ $script:WingetUpdateNotApplicable = -1978335189  # 0x8A15002B: package skipped, 
 
 # Packages updated by their own dedicated scripts.
 $script:SelfManagedPackages = @('npm', 'pnpm', 'corepack')
+
+$script:UnknownArgs = if ($ExcludeUnknown) { @() } else { @('--include-unknown') }
 
 $script:FailLog = [System.Collections.Generic.List[string]]::new()
 
@@ -122,6 +130,38 @@ function Show-WingetInventory {
     Write-Host ""
 }
 
+# Refreshes the Winget catalog so recently published versions are detected.
+function Update-WingetSources {
+    if (-not (Test-CommandAvailable winget)) { return }
+
+    & winget source update --disable-interactivity | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-WarningMessage "Winget catalog refresh exited with code $LASTEXITCODE; results may be outdated."
+    }
+}
+
+# Lists installed desktop programs (ARP\ ids) that Winget cannot match to its catalog.
+function Show-WingetUntrackedApps {
+    if (-not (Test-CommandAvailable winget)) { return }
+
+    Write-Section "--- Installed programs Winget cannot track ---"
+    $lines = @(& winget list --accept-source-agreements --disable-interactivity | Out-String -Width 300 -Stream)
+    $untracked = @($lines | Where-Object { $_ -match '\sARP\\' } | ForEach-Object {
+        # Show only the name; the wrapped Id and version columns add noise.
+        ($_ -replace '\s+ARP\\.*$', '').Trim()
+    })
+
+    if ($untracked.Count -eq 0) {
+        Write-Success "Every installed program is tracked by Winget."
+    }
+    else {
+        $untracked | Out-Host
+        Write-WarningMessage "$($untracked.Count) program(s) are not tracked by Winget."
+        Write-Host "These apps update themselves or need manual updates; Winget cannot update them." -ForegroundColor $script:ColorMuted
+    }
+    Write-Host ""
+}
+
 # Returns 'unavailable', 'none', 'available' or 'error'.
 function Show-WingetUpdates {
     if (-not (Test-CommandAvailable winget)) {
@@ -129,8 +169,7 @@ function Show-WingetUpdates {
         return 'unavailable'
     }
 
-    $arguments = @('list', '--upgrade-available', '--accept-source-agreements', '--disable-interactivity')
-    if ($IncludeUnknown) { $arguments += '--include-unknown' }
+    $arguments = @('list', '--upgrade-available', '--accept-source-agreements', '--disable-interactivity') + $script:UnknownArgs
 
     Write-Section "--- Winget and Microsoft Store updates ---"
     & winget @arguments | Out-Host
@@ -160,6 +199,9 @@ if ($Inventory) {
     }
 }
 
+if ($ShowUntracked -or $Inventory) { Show-WingetUntrackedApps }
+
+Update-WingetSources
 $wingetState = Show-WingetUpdates
 
 $globalUpdates = [System.Collections.Generic.List[object]]::new()
@@ -186,14 +228,16 @@ if (-not $Update) {
     Write-Host ""
     Write-Success "Update check complete. No applications were changed."
     Write-Host "Run this script with -Update to install available updates." -ForegroundColor $script:ColorMuted
+    if (-not $ShowUntracked -and -not $Inventory) {
+        Write-Host "Run with -ShowUntracked to list programs Winget cannot track." -ForegroundColor $script:ColorMuted
+    }
     exit 0
 }
 
 Write-Host ""
 if ($wingetState -in @('available', 'error') -and
     (Confirm-Action -Prompt "Install all available Winget and Store updates?" -Yes:$Yes)) {
-    $arguments = @('upgrade', '--all', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
-    if ($IncludeUnknown) { $arguments += '--include-unknown' }
+    $arguments = @('upgrade', '--all', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity') + $script:UnknownArgs
 
     & winget @arguments
     $exitCode = $LASTEXITCODE
