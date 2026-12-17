@@ -36,6 +36,7 @@ function Start-ElevatedDriverManager {
     $scriptArguments = '-Update'
     if ($Yes) { $scriptArguments += ' -Yes' }
     if ($Restart) { $scriptArguments += ' -Restart' }
+    if ($ListDevices) { $scriptArguments += ' -ListDevices' }
 
     # The elevated window closes when the script ends, so keep it open until Enter is pressed
     # (otherwise the user never sees the result) and still propagate the exit code.
@@ -70,6 +71,23 @@ function Get-DriverUpdates {
     }
 }
 
+function Select-LatestDriverPerDevice {
+    param([object[]]$Updates)
+
+    # Keep only the newest offered version per device; updates without a hardware ID stay on their own.
+    $groups = $Updates | Group-Object {
+        if ($_.DriverHardwareID) { $_.DriverHardwareID } else { $_.Identity.UpdateID }
+    }
+
+    foreach ($group in $groups) {
+        $ordered = @($group.Group | Sort-Object { $_.DriverVerDate } -Descending)
+        for ($i = 1; $i -lt $ordered.Count; $i++) {
+            Write-Host "Skipping older driver '$($ordered[$i].Title)' (newer version offered for the same device)." -ForegroundColor $script:ColorMuted
+        }
+        $ordered[0]
+    }
+}
+
 function Show-DeviceInventory {
     if (-not (Get-Command Get-PnpDevice -ErrorAction SilentlyContinue)) {
         Write-WarningMessage "Get-PnpDevice is unavailable; the hardware inventory was skipped."
@@ -93,16 +111,16 @@ function Show-DeviceInventory {
 Write-Section "=== Windows Driver Updates ==="
 Write-Host ""
 
-if ($ListDevices) {
-    Show-DeviceInventory
-}
-
 if ($Update -and -not (Test-IsAdministrator)) {
     if (-not (Confirm-Action -Prompt "Driver installation requires Administrator privileges. Restart this script elevated?" -Yes:$Yes)) {
         Write-Success "No drivers were changed."
         exit 0
     }
     exit (Start-ElevatedDriverManager)
+}
+
+if ($ListDevices) {
+    Show-DeviceInventory
 }
 
 Write-Host "Checking Windows Update for driver updates..." -ForegroundColor $script:ColorMuted
@@ -119,8 +137,9 @@ if ($driverUpdates.Count -eq 0) {
     Write-Success "No driver updates are currently available."
     exit 0
 }
+$driverUpdates = @(Select-LatestDriverPerDevice -Updates $driverUpdates)
 
-$displayUpdates = foreach ($driver in $driverUpdates) {
+$displayUpdates =foreach ($driver in $driverUpdates) {
     [PSCustomObject]@{
         Driver = $driver.Title
         SizeMB = [Math]::Round($driver.MaxDownloadSize / 1MB, 2)
