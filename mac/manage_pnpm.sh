@@ -4,30 +4,7 @@ SCRIPT_DIR="${0:A:h}"
 SCRIPT_NAME="${0:t}"
 source "$SCRIPT_DIR/lib/common.zsh" || exit 1
 
-AUTO_YES=0
-CHECK_ONLY=0
-
-usage() {
-    print -r -- "Usage: $SCRIPT_NAME [--check] [--yes]"
-    print -r -- "  --check  Only report whether an update is available."
-    print -r -- "  --yes    Confirm the update or repair non-interactively."
-    print -r -- "Exit status: 0 up to date or updated, 1 error, $EXIT_UPDATE_AVAILABLE update available (--check)."
-}
-
-while (( $# > 0 )); do
-    case "$1" in
-        -c|--check) CHECK_ONLY=1 ;;
-        -y|--yes) AUTO_YES=1 ;;
-        -h|--help) usage; exit 0 ;;
-        *) print_error "Unknown option: $1"; usage >&2; exit 2 ;;
-    esac
-    shift
-done
-
-if (( AUTO_YES && CHECK_ONLY )); then
-    print_error "--yes cannot be combined with --check."
-    exit 2
-fi
+parse_check_args "$@"
 
 clear_screen
 print_info "=== pnpm Update Check ==="
@@ -38,10 +15,7 @@ if ! command_exists pnpm; then
     exit 1
 fi
 
-if ! command_exists curl; then
-    print_error "Error: curl is required to check pnpm releases."
-    exit 1
-fi
+require_curl "pnpm"
 
 PNPM_PATH="$(command -v pnpm)"
 PNPM_REAL_PATH="${PNPM_PATH:A}"

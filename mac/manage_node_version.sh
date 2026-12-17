@@ -38,10 +38,7 @@ if ! command_exists node; then
     exit 1
 fi
 
-if ! command_exists curl; then
-    print_error "Error: curl is required to check Node.js releases."
-    exit 1
-fi
+require_curl "Node.js"
 
 CURRENT_VERSION_RAW="$(node --version 2>/dev/null)" || {
     print_error "The Node.js executable exists but could not report its version."

@@ -88,6 +88,41 @@ version_is_newer() {
 # Exit status used by check-style scripts when an update is available (0 = up to date, 1 = error).
 readonly EXIT_UPDATE_AVAILABLE=10
 
+# require_curl <what>: exits 1 unless curl is available (used by scripts that query release feeds).
+require_curl() {
+    if ! command_exists curl; then
+        print_error "Error: curl is required to check $1 releases."
+        exit 1
+    fi
+}
+
+print_check_usage() {
+    print -r -- "Usage: $SCRIPT_NAME [--check] [--yes]"
+    print -r -- "  --check  Only report whether an update is available."
+    print -r -- "  --yes    Confirm the update or repair non-interactively."
+    print -r -- "Exit status: 0 up to date or updated, 1 error, 2 usage, $EXIT_UPDATE_AVAILABLE update available (--check)."
+}
+
+# parse_check_args "$@": shared option parsing for the check-style manager scripts (manage_npm, manage_pnpm).
+# Sets CHECK_ONLY and AUTO_YES; prints usage and exits on --help or invalid input.
+parse_check_args() {
+    CHECK_ONLY=0
+    AUTO_YES=0
+    while (( $# > 0 )); do
+        case "$1" in
+            -c|--check) CHECK_ONLY=1 ;;
+            -y|--yes) AUTO_YES=1 ;;
+            -h|--help) print_check_usage; exit 0 ;;
+            *) print_error "Unknown option: $1"; print_check_usage >&2; exit 2 ;;
+        esac
+        shift
+    done
+    if (( AUTO_YES && CHECK_ONLY )); then
+        print_error "--yes cannot be combined with --check."
+        exit 2
+    fi
+}
+
 # run_step <description> <command...>
 # Runs the command with its output visible; on failure prints what failed and the exit status.
 run_step() {
