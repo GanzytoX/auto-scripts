@@ -100,14 +100,19 @@ END { emit() }
 # Hide macOS system apps, bundles nested inside other bundles and non-.app entries
 # (e.g. Application Scripts folders) unless --all is given.
 if (( ! SHOW_ALL )); then
-    APPLICATIONS_LIST="$(print -r -- "$APPLICATIONS_LIST" | awk -F'\t' '
+    # Also hidden: helper apps other apps keep under ~/Library (updaters, agents, Roblox player),
+    # Microsoft's shared updater, and build output of your own projects (.../target/<profile>/bundle/).
+    APPLICATIONS_LIST="$(print -r -- "$APPLICATIONS_LIST" | awk -F'\t' -v home="$HOME" '
     $3 !~ /\.app$/ { next }
     $3 ~ /^\/System\// || $3 ~ /^\/Library\/Apple\// || $3 ~ /^\/Library\/Developer\// { next }
     $3 ~ /^\/Library\/Application Support\/Script Editor\// || $3 ~ /^\/Library\/Image Capture\// { next }
+    $3 ~ /^\/Library\/Application Support\/Microsoft\// { next }
+    index($3, home "/Library/") == 1 { next }
+    $3 ~ /\/target\/(release|debug)\/bundle\// { next }
     $3 ~ /\.app\/.*\.app$/ { next }
     { print }
     ')"
-    print -r -- "  (user-installed apps only; use --all to include macOS system apps)"
+    print -r -- "  (user-installed apps only; helper apps, build output and macOS system apps hidden; use --all to include them)"
 fi
 
 if [[ -n "$APPLICATIONS_LIST" ]]; then
@@ -182,6 +187,9 @@ for path_directory in "${PATH_DIRECTORIES[@]}"; do
     (( ${PATH_COUNT[$path_directory]} > 1 )) && duplicate_note=" (x${PATH_COUNT[$path_directory]})"
     if [[ -d "$path_directory" ]]; then
         print -r -- "  [available] $path_directory$duplicate_note"
+    elif [[ "$path_directory" == /var/run/com.apple.security.cryptexd/* || "$path_directory" == /pkg/env/global/bin ]]; then
+        # Added by macOS itself (/etc/paths.d); these directories are expected to be absent
+        print -r -- "  [system]    $path_directory$duplicate_note"
     else
         (( PATH_MISSING_TOTAL++ ))
         print_warning "  [missing]   $path_directory$duplicate_note"
@@ -204,6 +212,10 @@ for command_name in ${(ko)commands}; do
         case "$command_path" in
             /usr/bin/*|/bin/*|/usr/sbin/*|/sbin/*|/System/*|/Library/Apple/*) continue ;;
         esac
+        # rustup proxies (cargo-fmt, rustfmt, rls, ...) are hardlinks of rustup: keep only the main entry points
+        if [[ "$command_path" == "$HOME/.cargo/bin/"* && -e "$HOME/.cargo/bin/rustup" && "$command_path" -ef "$HOME/.cargo/bin/rustup" ]]; then
+            case "$command_name" in cargo|rustc|rustup) ;; *) continue ;; esac
+        fi
     fi
     printf '  %-32s %s\n' "$command_name" "$command_path"
     (( PATH_COMMAND_TOTAL++ ))
