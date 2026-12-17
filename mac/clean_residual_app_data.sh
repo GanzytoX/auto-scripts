@@ -28,7 +28,8 @@ usage() {
     print -r -- "Usage: $SCRIPT_NAME [--clean] [--dry-run] [--yes]"
     print -r -- ""
     print -r -- "Options:"
-    print -r -- "  --clean     Enable cleanup mode to remove detected residual files and receipts."
+    print -r -- "  --clean     Enable cleanup mode to remove detected residual files, old app versions,"
+    print -r -- "              broken symlinks, Homebrew leftovers and receipts."
     print -r -- "  --dry-run   Audit and report orphaned files without deleting anything (default)."
     print -r -- "  -y, --yes   Auto-confirm cleanup prompts (non-interactive mode)."
     print -r -- "  -h, --help  Show this help message."
@@ -366,15 +367,20 @@ try:
 except Exception:
     pkgs = []
 
+# All com.apple.* receipts are skipped: pkgutil --forget cannot remove them (e.g. SafariTechPreview
+# fails with "Unknown error ... Code=2" and stays listed), and CLTools_SDK_* are empty stubs that
+# ship with every CLT install. Add prefixes here only if they can actually be forgotten.
+APPLE_CHECKED_RECEIPTS = ()
+
 for pkg in pkgs:
-    if pkg.startswith("com.apple."):
+    if pkg.startswith("com.apple.") and not pkg.startswith(APPLE_CHECKED_RECEIPTS):
         continue
     try:
         files = subprocess.check_output(["pkgutil", "--only-files", "--files", pkg], text=True).splitlines()
         info = subprocess.check_output(["pkgutil", "--pkg-info", pkg], text=True)
     except Exception:
         continue
-    
+
     vol = "/"
     loc = ""
     for line in info.splitlines():
@@ -383,7 +389,29 @@ for pkg in pkgs:
         elif line.startswith("location:"):
             loc = line.split(":", 1)[1].strip()
     prefix = os.path.join(vol, loc.lstrip("/"))
-    
+
+    # Bundle rule: a receipt that installs a top-level X.app is orphaned when X.app
+    # is neither in the installed-app inventory nor present at its install location.
+    top_apps = set()
+    for f in files:
+        parts = f.strip("/").split("/")
+        rel = ""
+        if len(parts) > 1 and parts[0] == "Applications":
+            parts = parts[1:]
+            rel = "Applications/"
+        if parts and parts[0].endswith(".app"):
+            top_apps.add((rel, parts[0][:-4]))
+    if top_apps:
+        installed_lower = {a.lower() for a in installed_raw_apps}
+        bundle_present = False
+        for rel, app_stem in top_apps:
+            if app_stem.lower() in installed_lower or os.path.isdir(os.path.join(prefix, rel + app_stem + ".app")):
+                bundle_present = True
+                break
+        if not bundle_present:
+            orphaned_receipts.append(pkg)
+        continue
+
     app_present = False
     pkg_lower = pkg.lower()
     for app in installed_raw_apps:
@@ -391,6 +419,7 @@ for pkg in pkgs:
         if (len(app_stem) > 3 and app_stem in pkg_lower) or pkg_lower in app_stem:
             app_present = True
             break
+    # Shared Microsoft components (fonts, frameworks, licensing) with no .app of their own
     if "microsoft" in pkg_lower and any(m in [a.lower() for a in installed_raw_apps] for m in ["microsoft word", "microsoft excel", "microsoft powerpoint", "onedrive", "microsoft teams"]):
         app_present = True
     if "docker" in pkg_lower and "docker" in installed_names:
@@ -416,6 +445,83 @@ for pkg in pkgs:
 
     if found_count == 0:
         orphaned_receipts.append(pkg)
+
+leftovers = []
+
+# Old versioned folders: siblings named like 1.2.3 under Application Support where a newer one exists
+VERSION_RE = re.compile(r"^\d+(\.\d+)+$")
+
+def version_key(name):
+    return tuple(int(x) for x in name.split("."))
+
+app_support = os.path.join(LIB, "Application Support")
+base_depth = app_support.rstrip(os.sep).count(os.sep)
+for root, dirs, _files in os.walk(app_support):
+    if root.count(os.sep) - base_depth >= 4:
+        dirs[:] = []
+        continue
+    dirs[:] = [d for d in dirs if not protected(os.path.join(root, d))]
+    versions = sorted((d for d in dirs if VERSION_RE.match(d)), key=version_key)
+    if len(versions) >= 2:
+        for old in versions[:-1]:
+            old_path = os.path.join(root, old)
+            leftovers.append({
+                "kind": "old_version",
+                "path": old_path,
+                "name": old,
+                "location": "~/Library/Application Support/" + os.path.relpath(root, app_support),
+                "note": "newer: " + versions[-1],
+                "size_bytes": path_size(old_path),
+                "system": False,
+                "trash": True
+            })
+    dirs[:] = [d for d in dirs if not VERSION_RE.match(d)]
+
+# Broken symlinks left behind by uninstalled tools
+for bin_dir in ("/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", os.path.join(HOME, ".local", "bin")):
+    try:
+        bin_names = sorted(os.listdir(bin_dir))
+    except Exception:
+        continue
+    for n in bin_names:
+        p = os.path.join(bin_dir, n)
+        if os.path.islink(p) and not os.path.exists(p):
+            leftovers.append({
+                "kind": "broken_symlink",
+                "path": p,
+                "name": n,
+                "location": bin_dir,
+                "note": "-> " + os.readlink(p),
+                "size_bytes": 0,
+                "system": not os.access(bin_dir, os.W_OK),
+                "trash": False
+            })
+
+# npm left under /opt/homebrew after the Homebrew node formula was removed
+npm_lib = "/opt/homebrew/lib/node_modules/npm"
+if os.path.isdir(npm_lib) and not os.path.isdir("/opt/homebrew/Cellar/node"):
+    leftovers.append({
+        "kind": "brew_leftover",
+        "path": npm_lib,
+        "name": "npm (lib/node_modules)",
+        "location": "/opt/homebrew/lib/node_modules",
+        "note": "Homebrew node is not installed; npm/npx stop working until reinstalled",
+        "size_bytes": path_size(npm_lib),
+        "system": False,
+        "trash": True
+    })
+    for shim in ("/opt/homebrew/bin/npm", "/opt/homebrew/bin/npx"):
+        if os.path.islink(shim) and os.path.realpath(shim).startswith(npm_lib + os.sep):
+            leftovers.append({
+                "kind": "brew_leftover",
+                "path": shim,
+                "name": os.path.basename(shim),
+                "location": "/opt/homebrew/bin",
+                "note": "-> " + os.readlink(shim),
+                "size_bytes": 0,
+                "system": not os.access("/opt/homebrew/bin", os.W_OK),
+                "trash": True
+            })
 
 orphan_paths = {o["path"] for o in orphaned_user_files}
 
@@ -487,6 +593,7 @@ output_data = {
     "orphaned_user_files": orphaned_user_files,
     "orphaned_launch_items": orphaned_launch_items,
     "orphaned_receipts": orphaned_receipts,
+    "leftovers": leftovers,
     "junk_items": junk_items,
     "tm_snapshots": tm_snapshots
 }
@@ -495,7 +602,7 @@ print(json.dumps(output_data))
 '
 
 print
-print_info "[1/5] Active System & Application Inventory"
+print_info "[1/7] Active System & Application Inventory"
 if ! command_exists python3; then
     print_error "Python 3 is required to inspect application bundles and package metadata."
     exit 1
@@ -516,7 +623,7 @@ print -r -- "  System & developer protection rules: Active"
 print_success "Inventory discovery completed."
 
 print
-print_info "[2/5] Orphaned App Data (user & system Library, containers, caches, prefs)"
+print_info "[2/7] Orphaned App Data (user & system Library, containers, caches, prefs)"
 
 ORPHAN_FILES_COUNT="$(python3 -c "import json, sys; d = json.loads(sys.argv[1]); print(len(d.get('orphaned_user_files', [])))" "$SCAN_JSON")"
 TOTAL_BYTES="$(python3 -c "import json, sys; d = json.loads(sys.argv[1]); print(sum(x.get('size_bytes', 0) for x in d.get('orphaned_user_files', [])))" "$SCAN_JSON")"
@@ -548,7 +655,7 @@ else
 fi
 
 print
-print_info "[3/5] Orphaned LaunchAgents & LaunchDaemons"
+print_info "[3/7] Orphaned LaunchAgents & LaunchDaemons"
 
 ORPHAN_LAUNCH_COUNT="$(python3 -c "import json, sys; d = json.loads(sys.argv[1]); print(len(d.get('orphaned_launch_items', [])))" "$SCAN_JSON")"
 
@@ -567,7 +674,7 @@ else
 fi
 
 print
-print_info "[4/5] Orphaned macOS Package Receipts (pkgutil)"
+print_info "[4/7] Orphaned macOS Package Receipts (pkgutil)"
 
 ORPHAN_RECEIPTS_COUNT="$(python3 -c "import json, sys; d = json.loads(sys.argv[1]); print(len(d.get('orphaned_receipts', [])))" "$SCAN_JSON")"
 
@@ -584,7 +691,36 @@ else
 fi
 
 print
-print_info "[5/5] General Junk (caches, logs, dev caches, Trash, backups, snapshots)"
+print_info "[5/7] Old App Versions, Broken Symlinks & Homebrew Leftovers"
+
+LEFTOVER_COUNT="$(scan_query "print(len(d['leftovers']))")"
+LEFTOVER_BYTES="$(scan_query "print(sum(x['size_bytes'] for x in d['leftovers']))")"
+
+if (( LEFTOVER_COUNT > 0 )); then
+    printf '  %-16s %-34s %-12s %s\n' "Kind" "Item" "Size" "Details"
+    printf '  %-16s %-34s %-12s %s\n' "----------------" "----------------------------------" "------------" "-------"
+    python3 -c "
+import json, sys
+d = json.loads(sys.argv[1])
+for it in d['leftovers']:
+    size = it['size_bytes']
+    if size < 1024:
+        s_str = f'{size} B'
+    elif size < 1048576:
+        s_str = f'{size/1024.0:.1f} KB'
+    elif size < 1073741824:
+        s_str = f'{size/1048576.0:.2f} MB'
+    else:
+        s_str = f'{size/1073741824.0:.2f} GB'
+    print(f\"  {it['kind']:<16} {it['name'][:32]:<34} {s_str:<12} {it['location']} ({it['note']})\")
+" "$SCAN_JSON"
+    print_warning "Total leftovers found: $LEFTOVER_COUNT (Reclaimable space: $(format_bytes "$LEFTOVER_BYTES"))"
+else
+    print_success "No old app versions, broken symlinks or Homebrew leftovers found. Clean!"
+fi
+
+print
+print_info "[6/7] General Junk (caches, logs, dev caches, Trash, backups, snapshots)"
 print -r -- "  Protected (never touched): $DOWNLOADS_REAL"
 
 JUNK_COUNT="$(scan_query "print(len(d['junk_items']))")"
@@ -619,9 +755,52 @@ if (( TM_COUNT > 0 )); then
 fi
 
 print
+print_info "[7/7] PATH hygiene (report only, nothing is edited)"
+typeset -a PATH_ORDER=()
+typeset -A PATH_SEEN_COUNT=()
+for pdir in ${(s.:.)PATH}; do
+    [[ -z "$pdir" ]] && continue
+    [[ -z "${PATH_SEEN_COUNT[$pdir]:-}" ]] && PATH_ORDER+=("$pdir")
+    PATH_SEEN_COUNT[$pdir]=$(( ${PATH_SEEN_COUNT[$pdir]:-0} + 1 ))
+done
+PATH_ISSUES=0
+PATH_NO_SOURCE=0
+for pdir in "${PATH_ORDER[@]}"; do
+    pcount="${PATH_SEEN_COUNT[$pdir]}"
+    pmissing=0
+    [[ -d "$pdir" ]] || pmissing=1
+    # Directories macOS itself puts on PATH (via /etc/paths.d) are expected to be absent
+    case "$pdir" in
+        /var/run/com.apple.security.cryptexd/*|/pkg/env/global/bin|/usr/ucb) pmissing=0 ;;
+    esac
+    (( pcount > 1 || pmissing )) || continue
+    (( PATH_ISSUES++ ))
+    pmsg=""
+    (( pmissing )) && pmsg="missing"
+    (( pcount > 1 )) && pmsg="${pmsg:+$pmsg, }appears $pcount times"
+    print_warning "  $pdir ($pmsg)"
+    psrc="$(grep -nF -e "$pdir" -e "${pdir/#$HOME/\$HOME}" "$HOME/.zshenv" "$HOME/.zprofile" "$HOME/.zshrc" "$HOME/.zlogin" "$HOME/.profile" 2>/dev/null | head -4)"
+    if [[ -n "$psrc" ]]; then
+        print -r -- "$psrc" | sed 's/^/      set in /'
+    else
+        (( PATH_NO_SOURCE++ ))
+    fi
+done
+if (( PATH_ISSUES > 0 )); then
+    if (( PATH_NO_SOURCE > 0 )); then
+        print_info "Entries without a 'set in' line are not in your shell config: they come from the app that launched"
+        print_info "this terminal (Orca, an IDE, an AI tool) or from a shell opened before your last rc change. Open a new"
+        print_info "Terminal.app window to see your real PATH."
+    fi
+    print_info "Tip: add 'typeset -U path PATH' at the end of ~/.zshrc to drop duplicates automatically."
+else
+    print_success "PATH has no missing or duplicate entries. Clean!"
+fi
+
+print
 print_info "=== Summary & Action Plan ==="
 
-TOTAL_ITEMS=$(( ORPHAN_FILES_COUNT + ORPHAN_LAUNCH_COUNT + ORPHAN_RECEIPTS_COUNT + JUNK_COUNT + TM_COUNT ))
+TOTAL_ITEMS=$(( ORPHAN_FILES_COUNT + ORPHAN_LAUNCH_COUNT + ORPHAN_RECEIPTS_COUNT + LEFTOVER_COUNT + JUNK_COUNT + TM_COUNT ))
 
 if (( TOTAL_ITEMS == 0 )); then
     print_success "Your system is completely clean! No residual application data detected."
@@ -629,7 +808,7 @@ if (( TOTAL_ITEMS == 0 )); then
 fi
 
 if (( DRY_RUN_MODE )); then
-    print_info "Audit complete: Found $ORPHAN_FILES_COUNT orphaned app data items, $ORPHAN_LAUNCH_COUNT background services, $ORPHAN_RECEIPTS_COUNT package receipts, $JUNK_COUNT junk categories and $TM_COUNT local snapshots."
+    print_info "Audit complete: Found $ORPHAN_FILES_COUNT orphaned app data items, $ORPHAN_LAUNCH_COUNT background services, $ORPHAN_RECEIPTS_COUNT package receipts, $LEFTOVER_COUNT old-version/symlink/Homebrew leftovers, $JUNK_COUNT junk categories and $TM_COUNT local snapshots."
     print -r -- "To clean these items, run:"
     print -r -- "  ${GREEN}$0 --clean${NC}"
     if (( ORPHAN_RECEIPTS_COUNT > 0 )); then
@@ -638,7 +817,8 @@ if (( DRY_RUN_MODE )); then
         print -r -- "  Because package receipts are managed in the system database (/var/db/receipts/),"
         print -r -- "  you can forget them with sudo using the following command:"
         print
-        printf "  sudo pkgutil --forget %s\n" "$(python3 -c "import json, sys; d = json.loads(sys.argv[1]); print(' '.join(d.get('orphaned_receipts', [])))" "$SCAN_JSON")"
+        # pkgutil --forget accepts a single package id per invocation
+        printf "  for p in %s; do sudo pkgutil --forget \"\$p\"; done\n" "$(python3 -c "import json, sys; d = json.loads(sys.argv[1]); print(' '.join(d.get('orphaned_receipts', [])))" "$SCAN_JSON")"
     fi
     exit 0
 fi
@@ -799,6 +979,49 @@ if (( CLEAN_MODE )); then
         fi
     fi
 
+    # 2c. Old app versions, broken symlinks and Homebrew leftovers (directories and shims go to Trash, symlinks are removed)
+    if (( LEFTOVER_COUNT > 0 )); then
+        typeset -A LEFTOVER_LABEL=(old_version "old app versions" brew_leftover "leftover Homebrew npm files" broken_symlink "broken symlinks")
+        for lkind in old_version brew_leftover broken_symlink; do
+            lcount="$(scan_query "print(sum(1 for x in d['leftovers'] if x['kind'] == '$lkind'))")"
+            (( lcount > 0 )) || continue
+            if confirm "Remove $lcount ${LEFTOVER_LABEL[$lkind]}?"; then
+                TRASH_DIR="${TRASH_DIR:-$HOME/.Trash/residual_apps_$(date +%Y%m%d_%H%M%S)}"
+                mkdir -p "$TRASH_DIR" || log_failure "mkdir" "$TRASH_DIR" "could not create Trash folder"
+                lmoved=0
+                while IFS=$'\t' read -r -u3 lsys ltrash lpath; do
+                    [[ -z "$lpath" || ( ! -e "$lpath" && ! -L "$lpath" ) ]] && continue
+                    if is_protected_path "$lpath"; then
+                        print_warning "Skipped protected path: $lpath"
+                        continue
+                    fi
+                    if (( ltrash )); then
+                        ldest="$TRASH_DIR/lo_${lmoved}_${lpath:t}"
+                        if (( lsys && EUID != 0 )); then
+                            l_err="$(sudo mv "$lpath" "$ldest" </dev/null 2>&1)"
+                        else
+                            l_err="$(mv "$lpath" "$ldest" 2>&1)"
+                        fi
+                    else
+                        if (( lsys && EUID != 0 )); then
+                            l_err="$(sudo rm -f -- "$lpath" </dev/null 2>&1)"
+                        else
+                            l_err="$(rm -f -- "$lpath" 2>&1)"
+                        fi
+                    fi
+                    if [[ -e "$lpath" || -L "$lpath" ]]; then
+                        log_failure "remove ${LEFTOVER_LABEL[$lkind]}" "$lpath" "$l_err"
+                    else
+                        (( lmoved++ ))
+                    fi
+                done 3< <(scan_query "[print('\t'.join(['1' if x['system'] else '0', '1' if x['trash'] else '0', x['path']])) for x in d['leftovers'] if x['kind'] == '$lkind']")
+                print_success "Processed ${LEFTOVER_LABEL[$lkind]}: $lmoved removed."
+            else
+                print_warning "Skipped ${LEFTOVER_LABEL[$lkind]}."
+            fi
+        done
+    fi
+
     # 3. Clean Package Receipts
     if (( ORPHAN_RECEIPTS_COUNT > 0 )); then
         RECEIPTS_LIST="$(python3 -c "import json, sys; d = json.loads(sys.argv[1]); print(' '.join(d.get('orphaned_receipts', [])))" "$SCAN_JSON")"
@@ -813,7 +1036,8 @@ if (( CLEAN_MODE )); then
         else
             print
             print_info "To remove the $ORPHAN_RECEIPTS_COUNT orphaned package receipts (requires administrator privileges), run:"
-            print -r -- "  ${GREEN}sudo pkgutil --forget $RECEIPTS_LIST${NC}"
+            # pkgutil --forget accepts a single package id per invocation
+            print -r -- "  ${GREEN}for p in $RECEIPTS_LIST; do sudo pkgutil --forget \"\$p\"; done${NC}"
         fi
     fi
 

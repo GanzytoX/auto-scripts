@@ -24,13 +24,13 @@
 | :------------------------------------------------------------------ | :------------------------------------------------------------------------------------- |
 | 📋 [get_system_info.sh](mac/get_system_info.sh)                     | Hardware, display Hz, battery, disk, network, security, auto-detected dev tools.       |
 | 🍺 [list_homebrew_inventory.sh](mac/list_homebrew_inventory.sh)     | Lists all Homebrew formulae, casks, taps, and services configured.                     |
-| 🧾 [list_installed_software.sh](mac/list_installed_software.sh)     | Audits macOS apps, Homebrew packages, PATH entries, executables, and package receipts. |
+| 🧾 [list_installed_software.sh](mac/list_installed_software.sh)     | Audits user-installed apps, Homebrew packages, PATH entries, executables, and receipts. |
 | 🔄 [update_homebrew_packages.sh](mac/update_homebrew_packages.sh)   | Upgrades Homebrew (incl. self-updating casks), reports failures, auto-cleans.          |
 | 🧰 [update_standalone_tools.sh](mac/update_standalone_tools.sh)     | Updates tools installed outside Homebrew (codex, agy, rustup, uv tools).               |
 | 🟢 [manage_node_version.sh](mac/manage_node_version.sh)             | Updates Node.js via brew, pnpm, fnm, nvm, n, volta, asdf or mise, and verifies it.     |
 | 🐍 [manage_python_version.sh](mac/manage_python_version.sh)         | Detects every Python install (brew, pyenv, uv, conda, Xcode...), EOL status, updates.  |
 | 📦 [list_global_node_packages.sh](mac/list_global_node_packages.sh) | Audits global NPM and PNPM packages with versions and file paths.                      |
-| 🧹 [clean_residual_app_data.sh](mac/clean_residual_app_data.sh)     | Cleans orphaned app data, LaunchAgents, receipts, and general junk (never Downloads).  |
+| 🧹 [clean_residual_app_data.sh](mac/clean_residual_app_data.sh)     | Cleans orphaned app data, old versions, broken links, receipts, junk (never Downloads). |
 | ⚡ [manage_pnpm.sh](mac/manage_pnpm.sh)                             | Checks, updates, installs, or repairs PNPM safely.                                     |
 | 🧹 [manage_npm.sh](mac/manage_npm.sh)                               | Checks, updates, or repairs NPM isolated to its active release line.                   |
 
@@ -104,6 +104,9 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 # Run continuously without prompting between sections
 ./mac/list_installed_software.sh --no-pause
 
+# Include macOS system apps and system commands (hidden by default)
+./mac/list_installed_software.sh --all
+
 # List all global npm and pnpm packages
 ./mac/list_global_node_packages.sh
 
@@ -112,7 +115,9 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
 # Interactively clean (each category asks for confirmation):
 #  - orphaned app data in ~/Library and /Library (Containers, Caches, Preferences, Cookies...), moved to Trash
-#  - orphaned LaunchAgents/LaunchDaemons & package receipts
+#  - orphaned LaunchAgents/LaunchDaemons & package receipts (apps whose bundle is gone; Apple receipts are skipped)
+#  - old versioned folders in Application Support, broken symlinks in bin dirs, leftover Homebrew npm
+#  - PATH report (duplicates / missing entries and the rc file that sets them; never edited)
 #  - general junk: caches, logs, Xcode iOS DeviceSupport cache, npm cache, Trash, iOS backups, Time Machine snapshots
 # ~/Downloads is never touched. /Library items and snapshots require sudo.
 # iOS backups and snapshots always ask for manual confirmation, even with --yes.

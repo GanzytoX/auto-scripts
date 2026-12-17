@@ -10,10 +10,12 @@ print_warning() {
 }
 
 NO_PAUSE=0
+SHOW_ALL=0
 
 usage() {
-    print -r -- "Usage: $SCRIPT_NAME [--no-pause]"
+    print -r -- "Usage: $SCRIPT_NAME [--no-pause] [--all]"
     print -r -- "  --no-pause  Run through all sections without prompting between steps."
+    print -r -- "  --all       Include macOS system apps and system commands (hidden by default)."
     print -r -- "  -h, --help  Show this help message."
 }
 
@@ -21,6 +23,9 @@ while (( $# > 0 )); do
     case "$1" in
         --no-pause)
             NO_PAUSE=1
+        ;;
+        --all)
+            SHOW_ALL=1
         ;;
         -h|--help)
             usage
@@ -92,6 +97,19 @@ function emit() {
 END { emit() }
 ')"
 
+# Hide macOS system apps, bundles nested inside other bundles and non-.app entries
+# (e.g. Application Scripts folders) unless --all is given.
+if (( ! SHOW_ALL )); then
+    APPLICATIONS_LIST="$(print -r -- "$APPLICATIONS_LIST" | awk -F'\t' '
+    $3 !~ /\.app$/ { next }
+    $3 ~ /^\/System\// || $3 ~ /^\/Library\/Apple\// || $3 ~ /^\/Library\/Developer\// { next }
+    $3 ~ /^\/Library\/Application Support\/Script Editor\// || $3 ~ /^\/Library\/Image Capture\// { next }
+    $3 ~ /\.app\/.*\.app$/ { next }
+    { print }
+    ')"
+    print -r -- "  (user-installed apps only; use --all to include macOS system apps)"
+fi
+
 if [[ -n "$APPLICATIONS_LIST" ]]; then
     printf '  %-40s %-18s %s\n' "Application" "Version" "Location"
     printf '  %-40s %-18s %s\n' "----------------------------------------" "------------------" "------------------------------"
@@ -147,32 +165,51 @@ print
 print_info "[4/9] PATH directories"
 PATH_DIRECTORIES=()
 typeset -A SEEN_PATH_DIRECTORIES
+typeset -A PATH_COUNT
+PATH_ENTRY_TOTAL=0
+PATH_MISSING_TOTAL=0
 for path_directory in ${(s.:.)PATH}; do
-    [[ -z "$path_directory" || -n "${SEEN_PATH_DIRECTORIES[$path_directory]:-}" ]] && continue
+    [[ -z "$path_directory" ]] && continue
+    (( PATH_ENTRY_TOTAL++ ))
+    PATH_COUNT[$path_directory]=$(( ${PATH_COUNT[$path_directory]:-0} + 1 ))
+    [[ -n "${SEEN_PATH_DIRECTORIES[$path_directory]:-}" ]] && continue
     SEEN_PATH_DIRECTORIES[$path_directory]=1
     PATH_DIRECTORIES+=("$path_directory")
 done
 
 for path_directory in "${PATH_DIRECTORIES[@]}"; do
+    duplicate_note=""
+    (( ${PATH_COUNT[$path_directory]} > 1 )) && duplicate_note=" (x${PATH_COUNT[$path_directory]})"
     if [[ -d "$path_directory" ]]; then
-        print -r -- "  [available] $path_directory"
+        print -r -- "  [available] $path_directory$duplicate_note"
     else
-        print_warning "  [missing]   $path_directory"
+        (( PATH_MISSING_TOTAL++ ))
+        print_warning "  [missing]   $path_directory$duplicate_note"
     fi
 done
-print_success "Total PATH directories: ${#PATH_DIRECTORIES[@]}"
+print_success "Total PATH directories: ${#PATH_DIRECTORIES[@]} unique of $PATH_ENTRY_TOTAL entries ($(( PATH_ENTRY_TOTAL - ${#PATH_DIRECTORIES[@]} )) duplicates, $PATH_MISSING_TOTAL missing)"
 
 prompt_continue
 
 print
 print_info "[5/9] Executables available in PATH"
 rehash
-PATH_COMMANDS="$(print -rl -- ${(k)commands} | sort)"
-if [[ -n "$PATH_COMMANDS" ]]; then
-    while IFS= read -r command_name; do
-        printf '  %-32s %s\n' "$command_name" "${commands[$command_name]}"
-    done <<< "$PATH_COMMANDS"
-    print_success "Total commands in PATH: $(print -r -- "$PATH_COMMANDS" | wc -l | tr -d ' ')"
+(( ! SHOW_ALL )) && print -r -- "  (macOS system commands hidden; use --all to include them)"
+PATH_COMMAND_TOTAL=0
+for command_name in ${(ko)commands}; do
+    command_path="${commands[$command_name]}"
+    # Skip directories and non-executable files that happen to live in a PATH directory
+    [[ -f "$command_path" && -x "$command_path" ]] || continue
+    if (( ! SHOW_ALL )); then
+        case "$command_path" in
+            /usr/bin/*|/bin/*|/usr/sbin/*|/sbin/*|/System/*|/Library/Apple/*) continue ;;
+        esac
+    fi
+    printf '  %-32s %s\n' "$command_name" "$command_path"
+    (( PATH_COMMAND_TOTAL++ ))
+done
+if (( PATH_COMMAND_TOTAL > 0 )); then
+    print_success "Total commands in PATH: $PATH_COMMAND_TOTAL"
 else
     print_warning "No executable commands were found in PATH."
 fi
@@ -196,7 +233,7 @@ prompt_continue
 
 print
 print_info "[7/9] Selected command versions"
-print -r -- "  PATH: $PATH"
+print -r -- "  PATH: $PATH_ENTRY_TOTAL entries (${#PATH_DIRECTORIES[@]} unique), see section 4"
 for tool_name in brew git node npm pnpm python3 ruby swift clang docker kubectl; do
     if command_exists "$tool_name"; then
         tool_path="$(command -v "$tool_name")"
@@ -238,7 +275,7 @@ print
 print_info "[9/9] Python packages"
 if command_exists python3; then
     if python3 -m pip --version >/dev/null 2>&1; then
-        python3 -m pip list 2>&1 | sed 's/^/  /'
+        python3 -m pip list --disable-pip-version-check 2>&1 | sed 's/^/  /'
     else
         print_warning "pip is not available for the active Python 3 installation."
     fi
