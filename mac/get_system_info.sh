@@ -36,18 +36,28 @@ fi
 
 HAVE_PYTHON=0
 if command_exists python3; then
-    HAVE_PYTHON=1
+    if [[ "$(command -v python3)" == /usr/bin/python3 ]] && ! xcode-select -p >/dev/null 2>&1; then
+        # Apple shim: running it without Command Line Tools opens an install dialog and fails.
+        print_warning "Warning: python3 is only Apple's shim (Command Line Tools missing); hardware, battery and display details are unavailable."
+    else
+        HAVE_PYTHON=1
+    fi
 else
     print_warning "Warning: python3 not found; hardware, battery and display details are unavailable."
 fi
 
 # get_profiler_json <DataType>: prints system_profiler JSON; on failure warns (stderr) with the real error.
 get_profiler_json() {
-    local out
-    if ! out="$(system_profiler "$1" -json 2>&1)"; then
-        print_warning "Warning: system_profiler $1 failed: ${out//$'\n'/ | }"
+    local out err_file err
+    err_file="$(mktemp "${TMPDIR:-/tmp}/sysprof.XXXXXX")" || return 1
+    # stderr stays out of stdout so stray warnings cannot corrupt the JSON.
+    if ! out="$(system_profiler "$1" -json 2>"$err_file")"; then
+        err="$(<"$err_file")"
+        rm -f "$err_file"
+        print_warning "Warning: system_profiler $1 failed: ${err//$'\n'/ | }"
         return 1
     fi
+    rm -f "$err_file"
     print -r -- "$out"
 }
 
@@ -271,7 +281,8 @@ PRIMARY_IF="$(route -n get default 2>/dev/null | awk '/interface:/ {print $2}')"
 GATEWAY="$(route -n get default 2>/dev/null | awk '/gateway:/ {print $2}')"
 WIFI_DEV="$(networksetup -listallhardwareports 2>/dev/null | awk '/Hardware Port: Wi-Fi/ {getline; print $2; exit}')"
 WIFI_DEV="${WIFI_DEV:-en0}"
-NET_IF="${PRIMARY_IF:-$WIFI_DEV}"
+# A VPN (utun*) can own the default route and has no MAC/SSID: only trust physical en* interfaces.
+if [[ "$PRIMARY_IF" == en<-> ]]; then NET_IF="$PRIMARY_IF"; else NET_IF="$WIFI_DEV"; fi
 WIFI_IP="$(ipconfig getifaddr "$NET_IF" 2>/dev/null)"
 WIFI_MAC="$(ifconfig "$NET_IF" 2>/dev/null | awk '/ether/ {print $2}')"
 # First exact "SSID :" line only (the BSSID line also contains "SSID : ").
@@ -410,7 +421,7 @@ done
 # Names already covered by the catalog, so the dynamic lists below only show what is new.
 typeset -A KNOWN_CMDS=()
 for entry in "${TOOL_CATALOG[@]}"; do KNOWN_CMDS[${${entry#*|}%%|*}]=1; done
-typeset -A BREW_ALIAS=(ripgrep rg imagemagick magick awscli aws google-cloud-sdk gcloud azure-cli az openjdk java python python3 fd fd gh gh git-lfs git-lfs vercel-cli vercel)
+typeset -A BREW_ALIAS=(ripgrep rg imagemagick magick awscli aws google-cloud-sdk gcloud azure-cli az openjdk java python python3 vercel-cli vercel)
 
 BREW_FORMULAE=""; BREW_CASKS=""
 if command_exists brew; then

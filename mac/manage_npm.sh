@@ -32,6 +32,9 @@ if command_exists brew; then
     BREW_PREFIX="$(brew --prefix 2>/dev/null)"
     if [[ -n "$BREW_PREFIX" && ( "$NPM_REAL_PATH" == "$BREW_PREFIX"/Cellar/node* || "$NPM_REAL_PATH" == "$BREW_PREFIX"/bin/npm ) ]]; then
         MANAGER="brew"
+        BREW_FORMULA="node"
+        # Versioned formula (node@NN): repair that one, not the unversioned 'node'.
+        [[ "$NPM_REAL_PATH" == "$BREW_PREFIX"/Cellar/node@<->/* ]] && BREW_FORMULA="${${NPM_REAL_PATH#${BREW_PREFIX}/Cellar/}%%/*}"
     fi
 fi
 
@@ -105,6 +108,16 @@ else
     ACTION_PROMPT="Repair npm by installing $LATEST_VERSION using $MANAGER?"
 fi
 
+# Reject unrepairable cases before asking the user to approve something that cannot run.
+if (( NPM_WORKS != 0 )); then
+    case "$MANAGER" in
+        fnm|nvm|volta|n|pnpm|official|npm)
+            print_error "npm is broken and cannot self-update. Reinstall Node.js using $MANAGER."
+            exit 1
+        ;;
+    esac
+fi
+
 if ! confirm "$ACTION_PROMPT"; then
     print_success "No changes were made."
     exit 0
@@ -117,7 +130,7 @@ case "$MANAGER" in
             npm install --global "npm@$LATEST_VERSION" || exit 1
         else
             print_info "Upgrading Node.js/npm with Homebrew..."
-            brew upgrade node || exit 1
+            brew upgrade "${BREW_FORMULA:-node}" || exit 1
         fi
     ;;
     fnm|nvm|volta|n|pnpm|official|npm)

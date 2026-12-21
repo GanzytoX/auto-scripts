@@ -130,6 +130,11 @@ query_global_packages() {
     query_status=$?
     query_error="$(<"$error_file")"
     rm -f "$error_file"
+    if (( query_status != 0 )) && [[ -n "$package_json" ]] && print -rn -- "$package_json" | parse_package_json >/dev/null 2>&1; then
+        # npm/pnpm exit non-zero for peer/extraneous problems but still print valid JSON.
+        print_warning "$display_name exited with status $query_status (dependency problems?); showing the listing it returned."
+        query_status=0
+    fi
     if (( query_status != 0 )); then
         print_error "$display_name could not list its global packages."
         [[ -n "$query_error" ]] && print -r -- "$query_error" >&2

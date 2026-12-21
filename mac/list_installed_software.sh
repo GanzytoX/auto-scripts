@@ -132,8 +132,8 @@ print
 print_info "[2/9] Homebrew formulae"
 if command_exists brew; then
     if ! FORMULAE_LIST="$(brew list --formula --versions 2>/dev/null)"; then
-        print_error "Could not list Homebrew formulae."
-        exit 1
+        print_warning "Could not list Homebrew formulae."
+        FORMULAE_LIST=""
     fi
     if [[ -n "$FORMULAE_LIST" ]]; then
         print -r -- "$FORMULAE_LIST" | sort
@@ -151,8 +151,8 @@ print
 print_info "[3/9] Homebrew casks"
 if command_exists brew; then
     if ! CASKS_LIST="$(brew list --cask --versions 2>/dev/null)"; then
-        print_error "Could not list Homebrew casks."
-        exit 1
+        print_warning "Could not list Homebrew casks."
+        CASKS_LIST=""
     fi
     if [[ -n "$CASKS_LIST" ]]; then
         print -r -- "$CASKS_LIST" | sort
@@ -230,10 +230,11 @@ prompt_continue
 
 print
 print_info "[6/9] macOS package receipts"
-if ! PACKAGE_RECEIPTS="$(pkgutil --pkgs 2>/dev/null | sort)"; then
-    print_error "Could not list macOS package receipts."
-    exit 1
+if ! PACKAGE_RECEIPTS_RAW="$(pkgutil --pkgs 2>/dev/null)"; then
+    print_warning "Could not list macOS package receipts."
+    PACKAGE_RECEIPTS_RAW=""
 fi
+PACKAGE_RECEIPTS="$(print -r -- "$PACKAGE_RECEIPTS_RAW" | sort)"
 if [[ -n "$PACKAGE_RECEIPTS" ]]; then
     print -r -- "$PACKAGE_RECEIPTS"
     print_success "Total package receipts: $(print -r -- "$PACKAGE_RECEIPTS" | wc -l | tr -d ' ')"
@@ -246,13 +247,18 @@ prompt_continue
 print
 print_info "[7/9] Selected command versions"
 print -r -- "  PATH: $PATH_ENTRY_TOTAL entries (${#PATH_DIRECTORIES[@]} unique), see section 4"
+xcode-select -p >/dev/null 2>&1 && CLT_OK=1 || CLT_OK=0
 for tool_name in brew git node npm pnpm python3 ruby swift clang docker kubectl; do
     if command_exists "$tool_name"; then
         tool_path="$(command -v "$tool_name")"
+        # /usr/bin tools are Apple shims that pop up an install dialog without Command Line Tools.
+        if [[ "$tool_path" == /usr/bin/* ]] && (( ! CLT_OK )); then
+            printf '  %-12s %-36s %s\n' "$tool_name" "Needs Command Line Tools (not run)" "$tool_path"
+            continue
+        fi
         if [[ "$tool_name" == "kubectl" ]]; then
+            # --client only: a plain `kubectl version` contacts the cluster and can hang.
             tool_version="$(kubectl version --client 2>/dev/null | sed -n '1p')"
-            [[ -z "$tool_version" ]] && tool_version="$(kubectl version --client=true 2>/dev/null | sed -n '1p')"
-            [[ -z "$tool_version" ]] && tool_version="$(kubectl version 2>/dev/null | sed -n '1p')"
         else
             tool_version="$("$tool_name" --version 2>/dev/null | sed -n '1p')"
         fi
@@ -261,7 +267,7 @@ for tool_name in brew git node npm pnpm python3 ruby swift clang docker kubectl;
     fi
 done
 
-if [[ -x /usr/bin/git ]]; then
+if [[ -x /usr/bin/git ]] && (( CLT_OK )) && [[ "$(command -v git)" != /usr/bin/git ]]; then
     system_git_version="$(/usr/bin/git --version 2>/dev/null)"
     printf '  %-12s %-36s %s\n' "system git" "$system_git_version" "/usr/bin/git"
 fi
@@ -273,9 +279,9 @@ print_info "[8/9] Global Node.js packages"
 for package_manager in npm pnpm; do
     if command_exists "$package_manager"; then
         print -r -- "  --- $package_manager ---"
-        if ! "$package_manager" list --global --depth=0 2>&1 | sed 's/^/  /'; then
-            print_warning "Could not list global $package_manager packages."
-        fi
+        pm_out="$("$package_manager" list --global --depth=0 2>&1)"; pm_rc=$?
+        [[ -n "$pm_out" ]] && print -r -- "$pm_out" | sed 's/^/  /'
+        (( pm_rc == 0 )) || print_warning "$package_manager list exited with status $pm_rc (it may report dependency problems)."
     else
         print_warning "$package_manager is not installed or is not available in PATH."
     fi

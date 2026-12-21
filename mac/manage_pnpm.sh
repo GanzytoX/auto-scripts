@@ -64,9 +64,9 @@ fi
 
 # Parse the top-level "version" key properly; never regex over the JSON.
 if command_exists jq; then
-    LATEST_VERSION="$(print -rn -- "$REGISTRY_JSON" | jq -r '.version // empty' 2>&1)"
+    LATEST_VERSION="$(print -rn -- "$REGISTRY_JSON" | jq -r '.version // empty' 2>/dev/null)"
 elif command_exists python3; then
-    LATEST_VERSION="$(print -rn -- "$REGISTRY_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("version",""))' 2>&1)"
+    LATEST_VERSION="$(print -rn -- "$REGISTRY_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("version",""))' 2>/dev/null)"
 else
     print_error "jq or python3 is required to read the npm registry response."
     exit 1
@@ -101,6 +101,11 @@ if (( PNPM_WORKS == 0 )); then
     ACTION_PROMPT="Update pnpm from $CURRENT_VERSION to $LATEST_VERSION using $MANAGER?"
 else
     ACTION_PROMPT="Repair pnpm by installing $LATEST_VERSION using $MANAGER?"
+fi
+
+if [[ "$MANAGER" == corepack ]] && (( PNPM_WORKS != 0 )); then
+    print_error "The Corepack shim is not working. Repair Corepack before updating pnpm."
+    exit 1
 fi
 
 if ! confirm "$ACTION_PROMPT"; then

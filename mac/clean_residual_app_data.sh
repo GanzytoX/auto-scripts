@@ -25,12 +25,12 @@ DRY_RUN_MODE=1
 AUTO_YES=0
 
 usage() {
-    print -r -- "Usage: $SCRIPT_NAME [--clean] [--dry-run] [--yes]"
+    print -r -- "Usage: $SCRIPT_NAME [--clean|--delete] [-n|--dry-run] [-y|--yes]"
     print -r -- ""
     print -r -- "Options:"
-    print -r -- "  --clean     Enable cleanup mode to remove detected residual files, old app versions,"
+    print -r -- "  --clean, --delete  Enable cleanup mode to remove detected residual files, old app versions,"
     print -r -- "              broken symlinks, Homebrew leftovers and receipts."
-    print -r -- "  --dry-run   Audit and report orphaned files without deleting anything (default)."
+    print -r -- "  -n, --dry-run   Audit and report orphaned files without deleting anything (default)."
     print -r -- "  -y, --yes   Auto-confirm cleanup prompts (non-interactive mode)."
     print -r -- "  -h, --help  Show this help message."
 }
@@ -338,7 +338,11 @@ orphaned_launch_items = []
 for lroot in launch_roots:
     if not os.path.exists(lroot):
         continue
-    for item in os.listdir(lroot):
+    try:
+        launch_items = os.listdir(lroot)
+    except Exception:
+        continue
+    for item in launch_items:
         if not item.endswith(".plist") or item.startswith("com.apple."):
             continue
         full_path = os.path.join(lroot, item)
@@ -353,7 +357,10 @@ for lroot in launch_roots:
                         prog = args[0]
         except Exception:
             continue
-        if prog and not os.path.exists(prog) and not prog.startswith("/usr/bin") and not prog.startswith("/bin"):
+        # Relative targets (resolved via PATH) and external volumes cannot be judged reliably.
+        if not prog or not prog.startswith("/") or prog.startswith("/Volumes/"):
+            continue
+        if not os.path.exists(prog) and not prog.startswith("/usr/bin") and not prog.startswith("/bin"):
             orphaned_launch_items.append({
                 "path": full_path,
                 "name": item,
@@ -435,6 +442,8 @@ for pkg in pkgs:
         sample_files = files[:10]
     else:
         sample_files = sample_files[:10]
+    if not sample_files:
+        continue  # metapackage without files: nothing to verify
 
     found_count = 0
     for f in sample_files:
@@ -462,7 +471,8 @@ for root, dirs, _files in os.walk(app_support):
         continue
     dirs[:] = [d for d in dirs if not protected(os.path.join(root, d))]
     versions = sorted((d for d in dirs if VERSION_RE.match(d)), key=version_key)
-    if len(versions) >= 2:
+    # Numeric siblings of an installed app may be data (profiles, SDKs): only treat orphaned parents as old installs.
+    if len(versions) >= 2 and not is_safe_or_active(os.path.basename(root)):
         for old in versions[:-1]:
             old_path = os.path.join(root, old)
             leftovers.append({
@@ -485,7 +495,7 @@ for bin_dir in ("/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", os.
         continue
     for n in bin_names:
         p = os.path.join(bin_dir, n)
-        if os.path.islink(p) and not os.path.exists(p):
+        if os.path.islink(p) and not os.path.exists(p) and not os.readlink(p).startswith("/Volumes/"):
             leftovers.append({
                 "kind": "broken_symlink",
                 "path": p,
@@ -499,7 +509,8 @@ for bin_dir in ("/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", os.
 
 # npm left under /opt/homebrew after the Homebrew node formula was removed
 npm_lib = "/opt/homebrew/lib/node_modules/npm"
-if os.path.isdir(npm_lib) and not os.path.isdir("/opt/homebrew/Cellar/node"):
+import shutil
+if os.path.isdir(npm_lib) and not os.path.isdir("/opt/homebrew/Cellar/node") and shutil.which("node") is None:
     leftovers.append({
         "kind": "brew_leftover",
         "path": npm_lib,
@@ -561,7 +572,7 @@ junk_defs = [
     ("npm_cache", "npm cache (~/.npm/_cacache)", False, False, kids(os.path.join(HOME, ".npm", "_cacache"))),
     ("system_caches", "System caches (/Library/Caches)", True, False, kids("/Library/Caches", True)),
     ("system_logs", "System logs (/Library/Logs)", True, False, log_kids("/Library/Logs")),
-    ("trash", "Trash", False, False, kids(os.path.join(HOME, ".Trash"))),
+    ("trash", "Trash (IRREVERSIBLE)", False, True, kids(os.path.join(HOME, ".Trash"))),
     ("ios_backups", "iOS device backups (IRREVERSIBLE)", False, True, kids(os.path.join(LIB, "Application Support", "MobileSync", "Backup")))
 ]
 
@@ -876,7 +887,7 @@ if (( CLEAN_MODE )); then
             CLEANED_COUNT=0
             FAILED_COUNT=0
             while IFS= read -r -u3 item_path; do
-                [[ -z "$item_path" || ! -e "$item_path" ]] && continue
+                [[ -z "$item_path" || ( ! -e "$item_path" && ! -L "$item_path" ) ]] && continue
                 if is_protected_path "$item_path"; then
                     print_warning "Skipped protected path: $item_path"
                     continue
@@ -903,7 +914,7 @@ if (( CLEAN_MODE )); then
             SYS_MOVED=0
             SYS_MOVE_FAILED=0
             while IFS= read -r -u3 item_path; do
-                [[ -z "$item_path" || ! -e "$item_path" ]] && continue
+                [[ -z "$item_path" || ( ! -e "$item_path" && ! -L "$item_path" ) ]] && continue
                 if is_protected_path "$item_path"; then
                     print_warning "Skipped protected path: $item_path"
                     continue
@@ -935,10 +946,10 @@ if (( CLEAN_MODE )); then
                 while IFS= read -r lpath; do
                     [[ -z "$lpath" || ! -e "$lpath" ]] && continue
                     launchctl bootout "gui/$(id -u)" "$lpath" >/dev/null 2>&1   # not loaded is expected
-                    la_err="$(mv "$lpath" "$HOME/.Trash/" 2>&1)"
-                    if (( $? != 0 )); then
-                        la_err="$la_err $(rm -f "$lpath" 2>&1)"
-                        [[ -e "$lpath" ]] && log_failure "mv/rm LaunchAgent" "$lpath" "$la_err"
+                    # Never fall back to rm: the user only agreed to move it to the Trash.
+                    la_err="$(mv -n "$lpath" "$HOME/.Trash/$(date +%Y%m%d_%H%M%S)_${lpath:t}" 2>&1)"
+                    if (( $? != 0 )) || [[ -e "$lpath" ]]; then
+                        log_failure "mv LaunchAgent to Trash" "$lpath" "${la_err:-not moved}"
                     fi
                 done <<< "$USER_LAUNCH_ITEMS"
                 print_success "Orphaned user LaunchAgents processed."
@@ -1027,7 +1038,7 @@ if (( CLEAN_MODE )); then
         RECEIPTS_LIST="$(python3 -c "import json, sys; d = json.loads(sys.argv[1]); print(' '.join(d.get('orphaned_receipts', [])))" "$SCAN_JSON")"
         if (( EUID == 0 )); then
             if confirm "Forget $ORPHAN_RECEIPTS_COUNT orphaned package receipts from macOS database?"; then
-                for r_pkg in ${(z)RECEIPTS_LIST}; do
+                for r_pkg in ${=RECEIPTS_LIST}; do
                     pk_err="$(pkgutil --forget "$r_pkg" 2>&1)"
                     (( $? != 0 )) && log_failure "pkgutil --forget" "$r_pkg" "$pk_err"
                 done

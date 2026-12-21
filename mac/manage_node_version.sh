@@ -239,6 +239,10 @@ case "$MANAGER" in
                 exit 1
             fi
             LATEST_SAME_MAJOR_TARGET="$BREW_AVAILABLE"
+        elif command_exists jq; then
+            # Versioned formula (node@NN): Homebrew may lag upstream, so verify against what brew offers.
+            BREW_AVAILABLE="$(brew info --json=v2 "$BREW_FORMULA" 2>/dev/null | jq -r '.formulae[0].versions.stable // empty')"
+            [[ -n "$BREW_AVAILABLE" ]] && LATEST_SAME_MAJOR_TARGET="$BREW_AVAILABLE"
         fi
         print_info "Upgrading $BREW_FORMULA with Homebrew..."
         run_step "brew upgrade $BREW_FORMULA" brew upgrade "$BREW_FORMULA" || exit 1

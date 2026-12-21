@@ -79,7 +79,7 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
 > 📌 **Note**: Scripts that modify your system always ask for confirmation first (`--yes` / `-Yes` to skip it). `manage_node_version`, `manage_python_version`, the cleanup scripts and the Windows application/driver scripts are read-only unless you pass an explicit flag (`--update` / `-Update` / `--clean` / `-Clean`); `manage_npm` and `manage_pnpm` (and their Windows versions) report and then **ask** before updating, so use `--check` / `-Check` for a strictly read-only run.
 >
-> 📌 **Exit codes**: `manage_node_version`, `manage_npm` and `manage_pnpm` (macOS and Windows) exit with **10** when an update is available in read-only mode, `0` when up to date, `1` on error and `2` on invalid usage. Update scripts that perform several operations (`clean_residual_app_data`, `update_homebrew_packages`, `update_standalone_tools`, `manage-application-updates.ps1`) exit with `1` if any operation failed.
+> 📌 **Exit codes**: `manage_node_version`, `manage_npm` and `manage_pnpm` (macOS and Windows) exit with **10** when an update is available in read-only mode (`manage_python_version` also exits **10** when `--update` runs without confirmation and installs nothing), `0` when up to date, `1` on error and `2` on invalid usage. Update scripts that perform several operations (`clean_residual_app_data`, `update_homebrew_packages`, `update_standalone_tools`, `manage-application-updates.ps1`) exit with `1` if any operation failed.
 
 ### 🍎 macOS Terminal Commands
 
@@ -120,7 +120,9 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 #  - PATH report (duplicates / missing entries and the rc file that sets them; never edited)
 #  - general junk: caches, logs, Xcode iOS DeviceSupport cache, npm cache, Trash, iOS backups, Time Machine snapshots
 # ~/Downloads is never touched. /Library items and snapshots require sudo.
-# iOS backups and snapshots always ask for manual confirmation, even with --yes.
+# iOS backups, the Trash and snapshots always ask for manual confirmation, even with --yes.
+# Launch items are only moved to the Trash (never deleted permanently); relative or /Volumes targets are not judged.
+# Old-version folders are only flagged when their parent app is no longer installed.
 # Any failed operation is printed with the real system error and repeated in a final summary.
 # Items macOS protects (Apple caches, Microsoft/Shortcuts group containers) are skipped, not reported as orphans.
 ./mac/clean_residual_app_data.sh --clean
@@ -153,11 +155,13 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 # Perform Node.js or Python update via detected manager
 ./mac/manage_node_version.sh --update
 ./mac/manage_python_version.sh --update   # updates every outdated install that has a supported manager
+# Non-interactive --update without --yes installs nothing and exits 10; add --yes to apply.
 
 # Move to the next / latest Python series with the same manager, then keep or fully remove the old one
 ./mac/manage_python_version.sh --jump next --dry-run    # preview only
 ./mac/manage_python_version.sh --jump latest --from 3.14
 ./mac/manage_python_version.sh --jump 3.15 --remove-old   # asks before deleting anything
+# If the manager's uninstall fails, nothing is deleted from disk.
 
 # Check/Repair NPM or PNPM
 ./mac/manage_pnpm.sh --check   # exit status 10 = update available (also for manage_node_version.sh without --update)

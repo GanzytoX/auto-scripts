@@ -14,9 +14,9 @@ DRY_RUN=0
 
 usage() {
     print -r -- "Usage: $SCRIPT_NAME [--update] [--yes] [--no-packages]"
-    print -r -- "  --update       Offer to install the latest patch of every installed Python series"
+    print -r -- "  --update, -u   Offer to install the latest patch of every installed Python series"
     print -r -- "                 that belongs to a supported manager (brew, pyenv, asdf, uv, mise)."
-    print -r -- "  --yes          Confirm updates non-interactively (requires --update)."
+    print -r -- "  --yes, -y      Confirm non-interactively (requires --update or --jump)."
     print -r -- "  --no-packages  Skip listing installed packages for each interpreter."
     print -r -- "  --jump TARGET  Move to another Python series with the same manager: 'next' (the next"
     print -r -- "                 series), 'latest' (newest stable on python.org) or an explicit series like 3.15."
@@ -24,7 +24,7 @@ usage() {
     print -r -- "  --from SERIES  Series to move away from (e.g. 3.14 or 3.14:brew when several managers hold it)."
     print -r -- "  --keep-old     With --jump: keep the previous series without asking."
     print -r -- "  --remove-old   With --jump: remove the previous series completely (still asks to confirm unless --yes)."
-    print -r -- "  --dry-run      With --jump: show everything that would be installed/removed, change nothing."
+    print -r -- "  --dry-run, -n  With --jump: show everything that would be installed/removed, change nothing."
     print -r -- "Exit status: 0 up to date or updated, 1 error, $EXIT_UPDATE_AVAILABLE update available (not installed)."
 }
 
@@ -34,9 +34,9 @@ while (( $# > 0 )); do
         -y|--yes) AUTO_YES=1 ;;
         --no-packages) WITH_PACKAGES=0 ;;
         --jump) [[ -n "${2:-}" ]] || { print_error "--jump needs a value: next, latest or a series like 3.15."; exit 2; }; JUMP_TARGET="$2"; shift ;;
-        --jump=*) JUMP_TARGET="${1#--jump=}" ;;
+        --jump=*) JUMP_TARGET="${1#--jump=}"; [[ -n "$JUMP_TARGET" ]] || { print_error "--jump needs a value: next, latest or a series like 3.15."; exit 2; } ;;
         --from) [[ -n "${2:-}" ]] || { print_error "--from needs a series like 3.14."; exit 2; }; JUMP_FROM="$2"; shift ;;
-        --from=*) JUMP_FROM="${1#--from=}" ;;
+        --from=*) JUMP_FROM="${1#--from=}"; [[ -n "$JUMP_FROM" ]] || { print_error "--from needs a series like 3.14."; exit 2; } ;;
         --keep-old) OLD_CHOICE="keep" ;;
         --remove-old) OLD_CHOICE="remove" ;;
         --dry-run|-n) DRY_RUN=1 ;;
@@ -152,7 +152,9 @@ for path in sorted(files, key=lambda p: int(os.path.basename(p).split(".")[0])):
         records.append(rec)
 
 active_cand = env("ACTIVE_CAND", "")
-active_exe = next((r["exe"] for r in records if active_cand and r.get("cand") == active_cand), "")
+active_exe = env("ACTIVE_EXE", "")
+if not active_exe:
+    active_exe = next((r["exe"] for r in records if active_cand and r.get("cand") == active_cand), "")
 
 by_exe = {}
 for r in records:
@@ -301,11 +303,16 @@ BREW_PREFIX=""
 command_exists brew && BREW_PREFIX="$(brew --prefix 2>/dev/null)"
 UV_PY_DIR=""
 if command_exists uv; then
-    UV_PY_DIR="$(uv python dir 2>&1)" || { print_warning "Warning: 'uv python dir' failed: ${UV_PY_DIR//$'\n'/ | }"; UV_PY_DIR=""; }
+    UV_PY_DIR="$(uv python dir 2>"$WORK/uvdir.err")" || { print_warning "Warning: 'uv python dir' failed: $(tr '\n' ' ' < "$WORK/uvdir.err")"; UV_PY_DIR=""; }
 fi
 
 # The interpreter the shell would run.
 ACTIVE_CAND="$(command -v python3 || command -v python)"
+# Real executable behind it (resolves pyenv/asdf/mise shims, which are filtered out of the candidates).
+ACTIVE_EXE=""
+if [[ -n "$ACTIVE_CAND" ]] && ! { [[ "$ACTIVE_CAND" == /usr/bin/python* ]] && ! xcode-select -p >/dev/null 2>&1; }; then
+    ACTIVE_EXE="$("$ACTIVE_CAND" -c 'import os,sys;print(os.path.realpath(sys.executable))' 2>/dev/null </dev/null)" || ACTIVE_EXE=""
+fi
 
 typeset -a RAW_CANDIDATES=()
 [[ -n "$ACTIVE_CAND" ]] && RAW_CANDIDATES+=("$ACTIVE_CAND")
@@ -315,7 +322,6 @@ RAW_CANDIDATES+=(
     ${PYENV_BASE}/versions/*/bin/python3(N-*)
     ${ASDF_BASE}/installs/python/*/bin/python3(N-*)
     $HOME/.local/share/mise/installs/python/*/bin/python3(N-*)
-    ${UV_PY_DIR:+$UV_PY_DIR}/*/bin/python3(N-*)
     $HOME/.local/share/uv/python/*/bin/python3(N-*)
     /Library/Frameworks/Python.framework/Versions/*/bin/python3(N-*)
     /Applications/Xcode*.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/*/bin/python3(N-*)
@@ -324,6 +330,7 @@ RAW_CANDIDATES+=(
     /opt/{miniconda3,anaconda3,miniforge3}/{bin,envs/*/bin}/python(N-*)
     /usr/bin/python3(N-*)
 )
+[[ -n "$UV_PY_DIR" ]] && RAW_CANDIDATES+=( "$UV_PY_DIR"/*/bin/python3(N-*) )
 [[ -n "$BREW_PREFIX" ]] && RAW_CANDIDATES+=( "$BREW_PREFIX"/opt/python@*/bin/python3(N-*) )
 if command_exists uv; then
     UV_LIST="$(uv python list --only-installed 2>&1)" || { print_warning "Warning: 'uv python list' failed: ${UV_LIST//$'\n'/ | }"; UV_LIST=""; }
@@ -369,13 +376,11 @@ for cand in "${CANDIDATES[@]}"; do
 done
 wait
 
-PROBE_FAILURES=0
 idx=0
 for cand in "${CANDIDATES[@]}"; do
     (( idx++ ))
     rc="$(<"$WORK/probe/$idx.rc")"
     if [[ "$rc" != "0" ]]; then
-        (( PROBE_FAILURES++ ))
         [[ "$rc" == 142 ]] && reason="timed out after 20s" || reason="exit status $rc: $(tail -3 "$WORK/probe/$idx.err" | tr '\n' ' ')"
         log_failure "probe interpreter" "$cand" "$reason"
         : > "$WORK/probe/$idx.json"
@@ -425,17 +430,12 @@ OUT_TSV="$WORK/actions.tsv"
 OUT_META="$WORK/meta"
 OUT_ALL="$WORK/all.tsv"
 OUT_SERIES="$WORK/series.tsv"
-PROBE_DIR="$WORK/probe" ACTIVE_CAND="$ACTIVE_CAND" WITH_PKGS="$WITH_PACKAGES" RELEASES_FILE="$RELEASES_FILE" EOL_FILE="$EOL_FILE" \
+PROBE_DIR="$WORK/probe" ACTIVE_CAND="$ACTIVE_CAND" ACTIVE_EXE="$ACTIVE_EXE" WITH_PKGS="$WITH_PACKAGES" RELEASES_FILE="$RELEASES_FILE" EOL_FILE="$EOL_FILE" \
 BREW_PREFIX="$BREW_PREFIX" PYENV_BASE="$PYENV_BASE" ASDF_BASE="$ASDF_BASE" UV_PY_DIR="$UV_PY_DIR" OUT_TSV="$OUT_TSV" OUT_META="$OUT_META" OUT_ALL="$OUT_ALL" OUT_SERIES="$OUT_SERIES" \
     "$ORCH_PY" -c "$REPORT_PY" || { print_error "Could not build the Python inventory report."; exit 1; }
 for s in "${SKIPPED[@]}"; do print_warning "Skipped: $s"; done
 
 OUTDATED_COUNT="$(sed -nE 's/^outdated=//p' "$OUT_META" 2>/dev/null)"
-if (( ! NETWORK_OK )); then
-    print_error "Update status could not be determined because python.org could not be reached."
-    exit 1
-fi
-
 finish() {
     print
     if (( ${#FAIL_LOG[@]} > 0 )); then
@@ -446,6 +446,11 @@ finish() {
     fi
     exit "${1:-0}"
 }
+
+if (( ! NETWORK_OK )); then
+    print_error "Update status could not be determined because python.org could not be reached."
+    finish 1
+fi
 
 # ------------------------------------------------------------------ Jump to another series (--jump)
 ask_yes_strict() {
@@ -464,10 +469,12 @@ find_dependent_envs() {
     local cfg root content
     for cfg in ${(u)cfgs}; do
         [[ "${cfg:t}" == pyvenv.cfg && -f "$cfg" ]] || continue
-        [[ "$cfg" == "$BREW_PREFIX"/Cellar/* || "$cfg" == "$BREW_PREFIX"/opt/* ]] && continue   # formula-internal environments
+        [[ -n "$BREW_PREFIX" && ( "$cfg" == "$BREW_PREFIX"/Cellar/* || "$cfg" == "$BREW_PREFIX"/opt/* ) ]] && continue   # formula-internal environments
         content="$(<"$cfg")"
         for root in "${roots[@]}"; do
-            [[ -n "$root" && "$content" == *"$root"* ]] && { print -r -- "${cfg:h}"; break; }
+            root="${root%/}"
+            # Trailing slash: the root of 3.14.1 must not match a venv built on 3.14.10.
+            [[ -n "$root" && "$content" == *"$root/"* ]] && { print -r -- "${cfg:h}"; break; }
         done
     done
 }
@@ -500,7 +507,7 @@ do_jump() {
         return 1
     fi
     if (( ${#matches[@]} > 1 )); then
-        if [[ -t 0 && -z "$JUMP_FROM" ]] || [[ -t 0 && -n "$JUMP_FROM" ]]; then
+        if [[ -t 0 ]]; then
             print_info "Several installs can be moved:"
             local i=1
             for o in "${matches[@]}"; do print -r -- "  $i) ${o%%:*}  (${o#*:})"; (( i++ )); done
@@ -559,7 +566,7 @@ do_jump() {
     print
     print_info "=== Jump: Python $src_series ($src_mgr) -> $target (latest patch $target_latest) ==="
     local active_old=0 oe
-    for oe in "${old_exes[@]}"; do [[ -n "$ACTIVE_CAND" && "$oe" == "${ACTIVE_CAND:A}" ]] && active_old=1; done
+    for oe in "${old_exes[@]}"; do [[ ( -n "$ACTIVE_EXE" && "$oe" == "$ACTIVE_EXE" ) || ( -n "$ACTIVE_CAND" && "$oe" == "${ACTIVE_CAND:A}" ) ]] && active_old=1; done
     (( active_old )) && print_warning "The Python $src_series being replaced is the one your shell runs as 'python3'."
 
     # --- install plan
@@ -602,8 +609,13 @@ do_jump() {
     for k in "${rm_cmds[@]}"; do print -r -- "  - run: $k   (interpreter, standard library and every package installed in it)"; done
     for k in "${rm_paths[@]}"; do print -r -- "  - delete: ${k/#$HOME/~}"; done
     for oe in "${old_exes[@]}"; do
-        local pk; pk="$("$oe" -m pip list --format=freeze 2>/dev/null | wc -l | tr -d ' ')"
-        print -r -- "  - ${pk:-?} installed package(s) of $oe will be lost"
+        local pk pk_out
+        if pk_out="$("$oe" -m pip list --format=freeze 2>/dev/null)"; then
+            pk="$(print -r -- "$pk_out" | grep -c .)"
+        else
+            pk="?"
+        fi
+        print -r -- "  - ${pk} installed package(s) of $oe will be lost"
     done
     if (( ${#dep_envs[@]} )); then
         print_warning "  Virtual environments built on it (they stop working; they are asked about separately):"
@@ -645,11 +657,12 @@ do_jump() {
             uv)
                 command_exists uv || { print_error "uv is not available in this shell."; return 1; }
                 step "uv python install $target_latest" uv python install "$target_latest" || return 1
-                new_exe="$(uv python find "$target_latest" 2>&1)" || { log_failure "uv python find" "$target_latest" "$new_exe"; return 1; } ;;
+                new_exe="$(uv python find "$target_latest" 2>"$WORK/uvfind.err")" || { log_failure "uv python find" "$target_latest" "$(<"$WORK/uvfind.err")"; return 1; } ;;
             mise)
                 command_exists mise || { print_error "mise is not available in this shell."; return 1; }
                 step "mise install python@$target_latest" mise install "python@$target_latest" || return 1
-                new_exe="$(mise where "python@$target_latest" 2>&1)/bin/python3" ;;
+                new_exe="$(mise where "python@$target_latest" 2>&1)" || { log_failure "mise where" "python@$target_latest" "$new_exe"; return 1; }
+                new_exe="$new_exe/bin/python3" ;;
         esac
         # Verify the new interpreter really runs and is the series we asked for.
         local got; got="$("$new_exe" --version 2>&1)"
@@ -692,14 +705,19 @@ do_jump() {
     fi
 
     # --- remove
-    local rc
+    local removal_ok=1
     for k in "${rm_cmds[@]}"; do
         print_info "Running: $k"
-        step "$k" ${=k} || continue
+        step "$k" ${=k} || removal_ok=0
     done
+    if (( ! removal_ok )); then
+        log_failure "remove python@$src_series" "$src_mgr" "package manager removal failed; files were kept so nothing is left half-removed"
+        return 1
+    fi
     local was_global=""
     if [[ "$src_mgr" == pyenv && -f "${PYENV_BASE}/version" ]]; then
-        for k in "${old_keys[@]}"; do [[ "$(<"${PYENV_BASE}/version")" == "$k" ]] && was_global="$k"; done
+        local -a global_versions=( ${(f)"$(<"${PYENV_BASE}/version")"} )
+        for k in "${old_keys[@]}"; do (( ${global_versions[(Ie)$k]} )) && was_global="$k"; done
         if [[ -n "$was_global" ]]; then
             print_warning "pyenv's global version was $was_global; switching it to $target_latest so it does not point to a removed version."
             step "pyenv global $target_latest" pyenv global "$target_latest"
@@ -768,13 +786,17 @@ if grep -q $'\tbrew\t' "$OUT_TSV"; then
     step "brew update-if-needed" brew update-if-needed
 fi
 
+SKIPPED_UPDATES=0
+ATTEMPTED_UPDATES=0
 while IFS=$'\t' read -r -u3 u_ver u_exe u_mgr u_key u_latest; do
     [[ -z "$u_mgr" ]] && continue
     [[ "$u_key" == "-" ]] && u_key=""   # "-" is a placeholder: an empty tab field would shift the columns
     if ! confirm "Update Python $u_ver -> $u_latest using $u_mgr${u_key:+ ($u_key)}?"; then
         print_success "Skipped $u_ver ($u_mgr)."
+        (( SKIPPED_UPDATES++ ))
         continue
     fi
+    (( ATTEMPTED_UPDATES++ ))
     case "$u_mgr" in
         brew)
             print_info "Upgrading $u_key with Homebrew..."
@@ -815,6 +837,10 @@ while IFS=$'\t' read -r -u3 u_ver u_exe u_mgr u_key u_latest; do
     esac
 done 3< "$OUT_TSV"
 
+if (( ATTEMPTED_UPDATES == 0 && SKIPPED_UPDATES > 0 )); then
+    print_warning "No update was installed ($SKIPPED_UPDATES skipped). Confirm interactively or re-run with --yes."
+    finish $EXIT_UPDATE_AVAILABLE
+fi
 if (( ${#FAIL_LOG[@]} == 0 )); then
     print_success "Python update run completed."
 fi

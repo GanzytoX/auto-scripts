@@ -72,8 +72,11 @@ update_status() {
     case "$1" in
         rustup)
             local out
-            out="$(rustup check 2>&1)" || { print unknown; return; }
-            [[ "$out" == *"Update available"* ]] && print yes || print no ;;
+            # rustup check exits non-zero when updates are available, so parse the output instead.
+            out="$(rustup check 2>&1)"
+            if [[ -z "$out" ]]; then print unknown
+            elif [[ "$out" == *"Update available"* ]]; then print yes
+            else print no; fi ;;
         codex)
             local cur latest
             cur="$(codex --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"

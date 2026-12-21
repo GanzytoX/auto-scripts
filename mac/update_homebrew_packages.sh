@@ -9,7 +9,7 @@ DRY_RUN=0
 GREEDY=1
 
 usage() {
-    print -r -- "Usage: $SCRIPT_NAME [--yes] [--dry-run] [--no-greedy]"
+    print -r -- "Usage: $SCRIPT_NAME [-y|--yes] [-n|--dry-run] [--no-greedy]"
     print -r -- "  --no-greedy  Skip casks that update themselves (auto_updates / latest)."
 }
 
@@ -61,14 +61,18 @@ if ! command_exists brew; then
     exit 1
 fi
 
-print_info "Refreshing Homebrew metadata..."
-if ! brew update-if-needed; then
-    print_error "Homebrew metadata could not be updated. No packages were changed."
-    exit 1
+if (( DRY_RUN )); then
+    print_info "Dry run: Homebrew metadata is not refreshed, so the list below may be stale."
+else
+    print_info "Refreshing Homebrew metadata..."
+    if ! brew update-if-needed; then
+        print_error "Homebrew metadata could not be updated. No packages were changed."
+        exit 1
+    fi
 fi
 
 # Pinned formulae are never upgraded; say so instead of hiding them.
-PINNED="$(brew list --pinned 2>&1)"
+PINNED="$(brew list --pinned 2>/dev/null)"
 if [[ -n "$PINNED" ]]; then
     print_warning "Pinned (will NOT be upgraded): ${PINNED//$'\n'/, }"
 fi
@@ -148,8 +152,9 @@ else
             brew upgrade "${GREEDY_FLAG[@]}" "$pkg" 2>&1 | tee "$LOG"
             if (( ${pipestatus[1]} == 0 )); then
                 (( UPGRADED++ ))
-            elif ! brew outdated --quiet "${GREEDY_FLAG[@]}" "$pkg" 2>/dev/null | grep -qxF "$pkg"; then
+            elif still_outdated="$(brew outdated --quiet "${GREEDY_FLAG[@]}" "$pkg" 2>/dev/null)" && ! print -r -- "$still_outdated" | grep -qxF "$pkg"; then
                 # brew exited non-zero (e.g. a retried download) but the package is no longer outdated.
+                # (If `brew outdated` itself fails we fall through to the failure branch.)
                 (( UPGRADED++ ))
                 print_warning "  brew reported errors for $pkg, but it is now up to date: $(grep -iE 'error|failed' "$LOG" | tail -1)"
             else
