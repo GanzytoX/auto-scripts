@@ -11,6 +11,9 @@ JUMP_TARGET=""
 JUMP_FROM=""
 OLD_CHOICE=""
 DRY_RUN=0
+INSTALL_LATEST=0
+CLEAN_REQUESTED=0
+MANAGER_CHOICE=""
 
 usage() {
     print -r -- "Usage: $SCRIPT_NAME [--update] [--yes] [--no-packages]"
@@ -24,7 +27,12 @@ usage() {
     print -r -- "  --from SERIES  Series to move away from (e.g. 3.14 or 3.14:brew when several managers hold it)."
     print -r -- "  --keep-old     With --jump: keep the previous series without asking."
     print -r -- "  --remove-old   With --jump: remove the previous series completely (still asks to confirm unless --yes)."
-    print -r -- "  --dry-run, -n  With --jump: show everything that would be installed/removed, change nothing."
+    print -r -- "  --install-latest  Install the newest stable Python series from python.org next to the existing ones"
+    print -r -- "                 (nothing is removed). Uses --manager, else the manager of your newest install."
+    print -r -- "  --manager MGR  With --install-latest: brew, pyenv, asdf, uv or mise."
+    print -r -- "  --clean        Remove every Python except the system ones (Apple/Xcode) and the newest installed one."
+    print -r -- "                 python.org and conda installs are listed but never removed. Asks before deleting (--yes approves)."
+    print -r -- "  --dry-run, -n  With --jump, --install-latest or --clean: show what would be done, change nothing."
     print -r -- "Exit status: 0 up to date or updated, 1 error, $EXIT_UPDATE_AVAILABLE update available (not installed)."
 }
 
@@ -40,22 +48,38 @@ while (( $# > 0 )); do
         --keep-old) OLD_CHOICE="keep" ;;
         --remove-old) OLD_CHOICE="remove" ;;
         --dry-run|-n) DRY_RUN=1 ;;
+        --install-latest) INSTALL_LATEST=1 ;;
+        --clean) CLEAN_REQUESTED=1 ;;
+        --manager) [[ -n "${2:-}" ]] || { print_error "--manager needs a value: brew, pyenv, asdf, uv or mise."; exit 2; }; MANAGER_CHOICE="$2"; shift ;;
+        --manager=*) MANAGER_CHOICE="${1#--manager=}"; [[ -n "$MANAGER_CHOICE" ]] || { print_error "--manager needs a value: brew, pyenv, asdf, uv or mise."; exit 2; } ;;
         -h|--help) usage; exit 0 ;;
         *) print_error "Unknown option: $1"; usage >&2; exit 2 ;;
     esac
     shift
 done
 
-if (( AUTO_YES && ! UPDATE_REQUESTED )) && [[ -z "$JUMP_TARGET" ]]; then
-    print_error "--yes can only be used together with --update or --jump."
+if (( AUTO_YES && ! UPDATE_REQUESTED && ! INSTALL_LATEST && ! CLEAN_REQUESTED )) && [[ -z "$JUMP_TARGET" ]]; then
+    print_error "--yes can only be used together with --update, --jump, --install-latest or --clean."
     exit 2
 fi
-if [[ -n "$JUMP_TARGET" ]] && (( UPDATE_REQUESTED )); then
-    print_error "--jump and --update cannot be combined."
+if (( (UPDATE_REQUESTED ? 1 : 0) + (INSTALL_LATEST ? 1 : 0) + (CLEAN_REQUESTED ? 1 : 0) + (${#JUMP_TARGET} ? 1 : 0) > 1 )); then
+    print_error "--update, --jump, --install-latest and --clean cannot be combined."
     exit 2
 fi
-if [[ -z "$JUMP_TARGET" ]] && [[ -n "$JUMP_FROM$OLD_CHOICE" || $DRY_RUN -eq 1 ]]; then
-    print_error "--from, --keep-old, --remove-old and --dry-run only work together with --jump."
+if [[ -z "$JUMP_TARGET" ]] && [[ -n "$JUMP_FROM$OLD_CHOICE" ]]; then
+    print_error "--from, --keep-old and --remove-old only work together with --jump."
+    exit 2
+fi
+if [[ -z "$JUMP_TARGET" ]] && (( DRY_RUN && ! INSTALL_LATEST && ! CLEAN_REQUESTED )); then
+    print_error "--dry-run only works together with --jump, --install-latest or --clean."
+    exit 2
+fi
+if [[ -n "$MANAGER_CHOICE" ]] && (( ! INSTALL_LATEST )); then
+    print_error "--manager only works together with --install-latest."
+    exit 2
+fi
+if [[ -n "$MANAGER_CHOICE" && ! "$MANAGER_CHOICE" =~ '^(brew|pyenv|asdf|uv|mise)$' ]]; then
+    print_error "Invalid --manager '$MANAGER_CHOICE': use brew, pyenv, asdf, uv or mise."
     exit 2
 fi
 if [[ -n "$JUMP_TARGET" && ! "$JUMP_TARGET" =~ '^(next|latest|[0-9]+\.[0-9]+)$' ]]; then
@@ -479,6 +503,76 @@ find_dependent_envs() {
     done
 }
 
+# install_series <manager> <series> <latest patch>: installs it next to whatever exists and verifies it runs.
+# Sets NEW_EXE. Returns 1 on failure (already logged).
+NEW_EXE=""
+install_series() {
+    local mgr="$1" target="$2" target_latest="$3" formula="python@$2"
+    NEW_EXE=""
+    case "$mgr" in
+        brew)
+            if ! brew info --json=v2 "$formula" >/dev/null 2>&1; then
+                print_error "Homebrew has no formula '$formula' yet (python.org has Python $target)."
+                return 1
+            fi
+            step "brew install $formula" brew install "$formula" || return 1
+            NEW_EXE="$BREW_PREFIX/opt/$formula/bin/python$target" ;;
+        pyenv)
+            command_exists pyenv || { print_error "pyenv is not available in this shell."; return 1; }
+            step "pyenv install -s $target_latest" pyenv install -s "$target_latest" || return 1
+            NEW_EXE="$PYENV_BASE/versions/$target_latest/bin/python3" ;;
+        asdf)
+            command_exists asdf || { print_error "asdf is not available in this shell."; return 1; }
+            step "asdf install python $target_latest" asdf install python "$target_latest" || return 1
+            NEW_EXE="$ASDF_BASE/installs/python/$target_latest/bin/python3" ;;
+        uv)
+            command_exists uv || { print_error "uv is not available in this shell."; return 1; }
+            step "uv python install $target_latest" uv python install "$target_latest" || return 1
+            NEW_EXE="$(uv python find "$target_latest" 2>"$WORK/uvfind.err")" || { log_failure "uv python find" "$target_latest" "$(<"$WORK/uvfind.err")"; return 1; } ;;
+        mise)
+            command_exists mise || { print_error "mise is not available in this shell."; return 1; }
+            step "mise install python@$target_latest" mise install "python@$target_latest" || return 1
+            NEW_EXE="$(mise where "python@$target_latest" 2>&1)" || { log_failure "mise where" "python@$target_latest" "$NEW_EXE"; return 1; }
+            NEW_EXE="$NEW_EXE/bin/python3" ;;
+    esac
+    local got; got="$("$NEW_EXE" --version 2>&1)"
+    if [[ "$got" != "Python $target."* ]]; then
+        log_failure "verify new interpreter" "$NEW_EXE" "expected Python $target.x, got: ${got:-no output}"
+        return 1
+    fi
+    print_success "$got is installed and working ($NEW_EXE)."
+}
+
+# build_removal_plan <manager> <series> <others_of_series_remain 0|1>
+# Reads PLAN_KEYS (manager keys) and PLAN_EXES (interpreter paths); appends to RM_CMDS, RM_PATHS and RM_ROOTS.
+typeset -a PLAN_KEYS=() PLAN_EXES=() RM_CMDS=() RM_PATHS=() RM_ROOTS=()
+build_removal_plan() {
+    local mgr="$1" series="$2" others_remain="$3" k oe
+    case "$mgr" in
+        brew)
+            for k in "${PLAN_KEYS[@]}"; do
+                RM_CMDS+=("brew uninstall $k")
+                RM_PATHS+=( "$BREW_PREFIX/Cellar/$k"(N) )
+                RM_ROOTS+=("$BREW_PREFIX/Cellar/$k/" "$BREW_PREFIX/opt/$k")
+                local cache; cache="$(brew --cache 2>/dev/null)"
+                [[ -n "$cache" ]] && RM_PATHS+=( "$cache"/downloads/*--${k}--*(N) "$cache"/${k}--*(N) )
+            done
+            (( others_remain )) || RM_PATHS+=( "$BREW_PREFIX/lib/python$series"(N) ) ;;
+        pyenv)  for k in "${PLAN_KEYS[@]}"; do RM_CMDS+=("pyenv uninstall -f $k"); RM_ROOTS+=("${PYENV_BASE:A}/versions/$k"); done ;;
+        asdf)   for k in "${PLAN_KEYS[@]}"; do RM_CMDS+=("asdf uninstall python $k"); RM_ROOTS+=("${ASDF_BASE:A}/installs/python/$k"); done ;;
+        mise)   for k in "${PLAN_KEYS[@]}"; do RM_CMDS+=("mise uninstall python@$k"); done; for oe in "${PLAN_EXES[@]}"; do RM_ROOTS+=("${oe%/bin/*}"); done ;;
+        uv)     for k in "${PLAN_KEYS[@]}"; do RM_CMDS+=("uv python uninstall $k"); done; for oe in "${PLAN_EXES[@]}"; do RM_ROOTS+=("${oe%/bin/*}"); done ;;
+    esac
+    # Per-user data of that series, only when no other interpreter of the series remains.
+    (( others_remain )) || RM_PATHS+=( "$HOME/Library/Python/$series"(N) "$HOME/.local/lib/python$series"(N) )
+}
+
+# Number of installed packages in an interpreter, or "?".
+count_packages() {
+    local out
+    if out="$("$1" -m pip list --format=freeze 2>/dev/null)"; then print -r -- "$out" | grep -c .; else print -r -- "?"; fi
+}
+
 do_jump() {
     local -a rows=( ${(f)"$(<"$OUT_ALL")"} )
     local -a f
@@ -570,7 +664,7 @@ do_jump() {
     (( active_old )) && print_warning "The Python $src_series being replaced is the one your shell runs as 'python3'."
 
     # --- install plan
-    local formula="python@$target" new_exe=""
+    local formula="python@$target"
     case "$src_mgr" in
         brew)  print -r -- "  Install:  brew install $formula" ;;
         pyenv) print -r -- "  Install:  pyenv install -s $target_latest" ;;
@@ -581,27 +675,12 @@ do_jump() {
     (( already_installed )) && print_warning "  Python $target is already installed with $src_mgr; the install step will be skipped."
 
     # --- removal plan (computed now so --dry-run can show it)
-    local -a rm_paths=() rm_roots=()
-    local -a rm_cmds=()
     local k i
-    case "$src_mgr" in
-        brew)
-            local old_formula="python@$src_series"
-            rm_cmds+=("brew uninstall $old_formula")
-            rm_paths+=( "$BREW_PREFIX/lib/python$src_series"(N) "$BREW_PREFIX/Cellar/$old_formula"(N) )
-            rm_roots+=("$BREW_PREFIX/Cellar/$old_formula/" "$BREW_PREFIX/opt/$old_formula")
-            local cache; cache="$(brew --cache 2>/dev/null)"
-            [[ -n "$cache" ]] && rm_paths+=( "$cache"/downloads/*--${old_formula}--*(N) "$cache"/${old_formula}--*(N) )
-            ;;
-        pyenv)  for k in "${old_keys[@]}"; do rm_cmds+=("pyenv uninstall -f $k"); rm_roots+=("${PYENV_BASE:A}/versions/$k"); done ;;
-        asdf)   for k in "${old_keys[@]}"; do rm_cmds+=("asdf uninstall python $k"); rm_roots+=("${ASDF_BASE:A}/installs/python/$k"); done ;;
-        mise)   for k in "${old_keys[@]}"; do rm_cmds+=("mise uninstall python@$k"); done; for oe in "${old_exes[@]}"; do rm_roots+=("${oe%/bin/*}"); done ;;
-        uv)     for k in "${old_keys[@]}"; do rm_cmds+=("uv python uninstall $k"); done; for oe in "${old_exes[@]}"; do rm_roots+=("${oe%/bin/*}"); done ;;
-    esac
-    # Per-user data of that series, only when no other interpreter of the series remains.
-    if (( ${#remaining_series_exes[@]} == 0 )); then
-        rm_paths+=( "$HOME/Library/Python/$src_series"(N) "$HOME/.local/lib/python$src_series"(N) )
-    fi
+    RM_CMDS=(); RM_PATHS=(); RM_ROOTS=()
+    PLAN_EXES=("${old_exes[@]}")
+    if [[ "$src_mgr" == brew ]]; then PLAN_KEYS=("python@$src_series"); else PLAN_KEYS=("${old_keys[@]}"); fi
+    build_removal_plan "$src_mgr" "$src_series" $(( ${#remaining_series_exes[@]} > 0 ? 1 : 0 ))
+    local -a rm_cmds=("${RM_CMDS[@]}") rm_paths=("${RM_PATHS[@]}") rm_roots=("${RM_ROOTS[@]}")
     local -a dep_envs=( ${(f)"$(find_dependent_envs "${rm_roots[@]}")"} )
 
     print
@@ -609,13 +688,7 @@ do_jump() {
     for k in "${rm_cmds[@]}"; do print -r -- "  - run: $k   (interpreter, standard library and every package installed in it)"; done
     for k in "${rm_paths[@]}"; do print -r -- "  - delete: ${k/#$HOME/~}"; done
     for oe in "${old_exes[@]}"; do
-        local pk pk_out
-        if pk_out="$("$oe" -m pip list --format=freeze 2>/dev/null)"; then
-            pk="$(print -r -- "$pk_out" | grep -c .)"
-        else
-            pk="?"
-        fi
-        print -r -- "  - ${pk} installed package(s) of $oe will be lost"
+        print -r -- "  - $(count_packages "$oe") installed package(s) of $oe will be lost"
     done
     if (( ${#dep_envs[@]} )); then
         print_warning "  Virtual environments built on it (they stop working; they are asked about separately):"
@@ -638,39 +711,7 @@ do_jump() {
         confirm "Install Python $target_latest with $src_mgr now?" || { print_success "No changes were made."; return 0; }
     fi
     if (( ! already_installed )); then
-        case "$src_mgr" in
-            brew)
-                if ! brew info --json=v2 "$formula" >/dev/null 2>&1; then
-                    print_error "Homebrew has no formula '$formula' yet (python.org has Python $target)."
-                    return 1
-                fi
-                step "brew install $formula" brew install "$formula" || return 1
-                new_exe="$BREW_PREFIX/opt/$formula/bin/python$target" ;;
-            pyenv)
-                command_exists pyenv || { print_error "pyenv is not available in this shell."; return 1; }
-                step "pyenv install -s $target_latest" pyenv install -s "$target_latest" || return 1
-                new_exe="$PYENV_BASE/versions/$target_latest/bin/python3" ;;
-            asdf)
-                command_exists asdf || { print_error "asdf is not available in this shell."; return 1; }
-                step "asdf install python $target_latest" asdf install python "$target_latest" || return 1
-                new_exe="$ASDF_BASE/installs/python/$target_latest/bin/python3" ;;
-            uv)
-                command_exists uv || { print_error "uv is not available in this shell."; return 1; }
-                step "uv python install $target_latest" uv python install "$target_latest" || return 1
-                new_exe="$(uv python find "$target_latest" 2>"$WORK/uvfind.err")" || { log_failure "uv python find" "$target_latest" "$(<"$WORK/uvfind.err")"; return 1; } ;;
-            mise)
-                command_exists mise || { print_error "mise is not available in this shell."; return 1; }
-                step "mise install python@$target_latest" mise install "python@$target_latest" || return 1
-                new_exe="$(mise where "python@$target_latest" 2>&1)" || { log_failure "mise where" "python@$target_latest" "$new_exe"; return 1; }
-                new_exe="$new_exe/bin/python3" ;;
-        esac
-        # Verify the new interpreter really runs and is the series we asked for.
-        local got; got="$("$new_exe" --version 2>&1)"
-        if [[ "$got" != "Python $target."* ]]; then
-            log_failure "verify new interpreter" "$new_exe" "expected Python $target.x, got: ${got:-no output}"
-            return 1
-        fi
-        print_success "$got is installed and working ($new_exe)."
+        install_series "$src_mgr" "$target" "$target_latest" || return 1
     else
         print_success "Python $target is already installed; nothing to install."
     fi
@@ -760,10 +801,248 @@ do_jump() {
     return 0
 }
 
+# ------------------------------------------------------------------ Install the newest series (--install-latest)
+do_install_latest() {
+    local -a rows=( ${(f)"$(<"$OUT_ALL")"} ) f
+    local -a series_list=( ${(f)"$(cut -f1 "$OUT_SERIES")"} )
+    if (( ${#series_list[@]} == 0 )); then
+        print_error "python.org lists no stable Python series."
+        return 1
+    fi
+    local target="${series_list[-1]}"
+    local target_latest; target_latest="$(awk -F'\t' -v s="$target" '$1 == s {print $2}' "$OUT_SERIES")"
+
+    # Manager: --manager, else the one holding the newest supported install, else the first one available.
+    local mgr="$MANAGER_CHOICE" row best="" m
+    if [[ -z "$mgr" ]]; then
+        for row in "${rows[@]}"; do
+            f=("${(@ps:\t:)row}")
+            [[ " brew pyenv asdf uv mise " == *" ${f[3]} "* ]] || continue
+            if [[ -z "$best" ]] || version_is_newer "${f[1]}" "$best"; then best="${f[1]}"; mgr="${f[3]}"; fi
+        done
+    fi
+    if [[ -z "$mgr" ]]; then
+        for m in brew uv mise pyenv asdf; do command_exists "$m" && { mgr="$m"; break; }; done
+    fi
+    if [[ -z "$mgr" ]]; then
+        print_error "No supported manager found (brew, pyenv, asdf, uv, mise). Install one or download Python $target_latest from https://www.python.org/downloads/macos/."
+        return 1
+    fi
+    command_exists "$mgr" || { print_error "$mgr is not available in this shell."; return 1; }
+
+    # Already installed with that manager?
+    local have=""
+    for row in "${rows[@]}"; do
+        f=("${(@ps:\t:)row}")
+        [[ "${f[5]}" == "$target" && "${f[3]}" == "$mgr" ]] && have="${f[1]}"
+    done
+
+    print
+    print_info "=== Install latest: Python $target_latest with $mgr (nothing will be removed) ==="
+    if [[ -n "$have" ]] && ! version_is_newer "$target_latest" "$have"; then
+        print_success "Python $have is already installed with $mgr; nothing to do."
+        return 0
+    fi
+    if [[ -n "$have" ]]; then
+        print_warning "Python $have is installed with $mgr; use --update to bring it to $target_latest."
+        return 0
+    fi
+    case "$mgr" in
+        brew)  print -r -- "  Install:  brew install python@$target" ;;
+        pyenv) print -r -- "  Install:  pyenv install -s $target_latest" ;;
+        asdf)  print -r -- "  Install:  asdf install python $target_latest" ;;
+        uv)    print -r -- "  Install:  uv python install $target_latest" ;;
+        mise)  print -r -- "  Install:  mise install python@$target_latest" ;;
+    esac
+    if (( DRY_RUN )); then
+        print_success "Dry run: nothing was changed."
+        return 0
+    fi
+    confirm "Install Python $target_latest with $mgr now?" || { print_success "No changes were made."; return 0; }
+    install_series "$mgr" "$target" "$target_latest" || return 1
+    print_success "Python $target_latest installed; the previous versions were kept."
+    print_info "To remove the old ones and keep only this one run: $SCRIPT_NAME --clean"
+}
+
+# ------------------------------------------------------------------ Keep only the newest install (--clean)
+do_clean() {
+    local -a rows=( ${(f)"$(<"$OUT_ALL")"} ) f
+    local row keep_exe="" keep_ver="" keep_mgr="" keep_key="" keep_series=""
+    # Newest non-system interpreter.
+    for row in "${rows[@]}"; do
+        f=("${(@ps:\t:)row}")
+        [[ "${f[3]}" == apple ]] && continue
+        if [[ -z "$keep_ver" ]] || version_is_newer "${f[1]}" "$keep_ver"; then
+            keep_ver="${f[1]}"; keep_exe="${f[2]}"; keep_mgr="${f[3]}"; keep_key="${f[4]}"; keep_series="${f[5]}"
+        fi
+    done
+    if [[ -z "$keep_exe" ]]; then
+        print_success "Only system Pythons (Apple/Xcode) are installed; nothing to clean."
+        return 0
+    fi
+
+    # Everything else: removable (supported manager) or manual.
+    local -a rm_rows=() manual=()
+    for row in "${rows[@]}"; do
+        f=("${(@ps:\t:)row}")
+        [[ "${f[3]}" == apple || "${f[2]}" == "$keep_exe" ]] && continue
+        if [[ " brew pyenv asdf uv mise " == *" ${f[3]} "* ]]; then rm_rows+=("$row"); else manual+=("${f[1]}  ${f[2]}  (${f[3]})"); fi
+    done
+
+    print
+    print_info "=== Clean: keep only Python $keep_ver ($keep_mgr) and the system Pythons ==="
+    print -r -- "  Keep:  $keep_ver  $keep_exe"
+    local newest_site; newest_site="$(tail -1 "$OUT_SERIES" | cut -f2)"
+    if [[ -n "$newest_site" ]] && version_is_newer "$newest_site" "$keep_ver"; then
+        print_warning "  python.org has $newest_site (newer than the one kept); run --install-latest first if you want that one kept."
+    fi
+    local m
+    if (( ${#manual[@]} )); then
+        print_warning "Not removable by this script (remove them yourself):"
+        for m in "${manual[@]}"; do print -r -- "    $m"; done
+    fi
+    if (( ${#rm_rows[@]} == 0 )); then
+        print_success "Nothing to remove."
+        return 0
+    fi
+
+    # Group by manager + removal unit (brew: formula; others: version key).
+    RM_CMDS=(); RM_PATHS=(); RM_ROOTS=()
+    typeset -a removed_labels=() all_exes=() pyenv_keys=()
+    local g_key g_exe g_ver g_series g_mgr remain others
+    for row in "${rm_rows[@]}"; do
+        f=("${(@ps:\t:)row}")
+        g_ver="${f[1]}"; g_exe="${f[2]}"; g_mgr="${f[3]}"; g_key="${f[4]}"; g_series="${f[5]}"
+        # Other interpreters of the same series that stay: the kept one, or non-removable ones.
+        others=0
+        [[ "$keep_series" == "$g_series" ]] && others=1
+        for m in "${manual[@]}"; do [[ "${m%% *}" == "$g_series".* ]] && others=1; done
+        if [[ "$g_mgr" == brew ]]; then
+            local blockers; blockers="$(brew uses --installed "$g_key" 2>/dev/null | paste -sd' ' -)"
+            if [[ -n "$blockers" ]]; then
+                print_warning "  Skipping $g_key: still required by Homebrew formulae: $blockers"
+                continue
+            fi
+        fi
+        PLAN_KEYS=("$g_key"); PLAN_EXES=("$g_exe")
+        build_removal_plan "$g_mgr" "$g_series" "$others"
+        removed_labels+=("$g_ver ($g_mgr)"); all_exes+=("$g_exe")
+        [[ "$g_mgr" == pyenv ]] && pyenv_keys+=("$g_key")
+    done
+    if (( ${#removed_labels[@]} == 0 )); then
+        print_warning "Nothing could be removed."
+        return 0
+    fi
+    RM_PATHS=( ${(u)RM_PATHS} )
+    local -a dep_envs=( ${(f)"$(find_dependent_envs "${RM_ROOTS[@]}")"} )
+
+    print
+    print_info "Everything below will be removed (${#removed_labels[@]} install(s): ${(j:, :)removed_labels}):"
+    local k oe
+    for k in "${RM_CMDS[@]}"; do print -r -- "  - run: $k   (interpreter, standard library and every package installed in it)"; done
+    for k in "${RM_PATHS[@]}"; do print -r -- "  - delete: ${k/#$HOME/~}"; done
+    for oe in "${all_exes[@]}"; do print -r -- "  - $(count_packages "$oe") installed package(s) of $oe will be lost"; done
+    if (( ${#dep_envs[@]} )); then
+        print_warning "  Virtual environments built on them (they stop working; asked about separately):"
+        for k in "${dep_envs[@]}"; do print -r -- "      ${k/#$HOME/~}"; done
+    fi
+    for oe in "${all_exes[@]}"; do
+        [[ ( -n "$ACTIVE_EXE" && "$oe" == "$ACTIVE_EXE" ) || ( -n "$ACTIVE_CAND" && "$oe" == "${ACTIVE_CAND:A}" ) ]] \
+            && print_warning "  The Python you run as 'python3' ($oe) will be removed."
+    done
+
+    if (( DRY_RUN )); then
+        print
+        print_success "Dry run: nothing was changed."
+        return 0
+    fi
+    print
+    if ! (( AUTO_YES )); then
+        ask_yes_strict "Permanently delete ALL of the above, keeping only Python $keep_ver? This cannot be undone." || { print_success "No changes were made."; return 0; }
+    fi
+
+    local removal_ok=1
+    for k in "${RM_CMDS[@]}"; do
+        print_info "Running: $k"
+        step "$k" ${=k} || removal_ok=0
+    done
+    if (( ! removal_ok )); then
+        log_failure "clean python" "$keep_mgr" "some package manager removals failed; files of the failed ones were kept"
+    fi
+    if (( ${#pyenv_keys[@]} )) && [[ -f "${PYENV_BASE}/version" ]]; then
+        local -a global_versions=( ${(f)"$(<"${PYENV_BASE}/version")"} )
+        for k in "${pyenv_keys[@]}"; do
+            if (( ${global_versions[(Ie)$k]} )); then
+                local new_global="system"; [[ "$keep_mgr" == pyenv ]] && new_global="$keep_key"
+                print_warning "pyenv's global version was $k; switching it to $new_global."
+                step "pyenv global $new_global" pyenv global "$new_global"
+                break
+            fi
+        done
+    fi
+    if (( removal_ok )); then
+        local err
+        for k in "${RM_PATHS[@]}"; do
+            [[ -e "$k" || -L "$k" ]] || continue
+            err="$(rm -rf -- "$k" 2>&1)"
+            [[ -e "$k" || -L "$k" ]] && log_failure "rm -rf" "$k" "$err" || print -r -- "  removed: ${k/#$HOME/~}"
+        done
+        if (( ${#dep_envs[@]} )); then
+            if ask_yes_strict "Also delete the ${#dep_envs[@]} virtual environment(s) built on the removed Pythons (they no longer work)?"; then
+                for k in "${dep_envs[@]}"; do
+                    [[ -f "$k/pyvenv.cfg" ]] || continue
+                    err="$(rm -rf -- "$k" 2>&1)"
+                    [[ -e "$k" ]] && log_failure "rm -rf" "$k" "$err" || print -r -- "  removed: ${k/#$HOME/~}"
+                done
+            else
+                print_warning "Virtual environments were left in place and are now broken: recreate them with Python $keep_ver."
+            fi
+        fi
+    fi
+
+    print_info "Checking for leftovers..."
+    local -a leftovers=()
+    for oe in "${all_exes[@]}"; do [[ -e "$oe" ]] && leftovers+=("$oe"); done
+    for k in "${RM_ROOTS[@]}"; do [[ -e "${k%/}" ]] && leftovers+=("${k%/}"); done
+    if (( ${#leftovers[@]} == 0 )); then
+        print_success "Done: only Python $keep_ver and the system Pythons remain."
+    else
+        for k in "${leftovers[@]}"; do log_failure "leftover" "$k" "still present after removal"; done
+    fi
+    return 0
+}
+
 if [[ -n "$JUMP_TARGET" ]]; then
     do_jump
     finish $?
 fi
+if (( INSTALL_LATEST )); then
+    do_install_latest
+    finish $?
+fi
+if (( CLEAN_REQUESTED )); then
+    do_clean
+    finish $?
+fi
+
+# Hints: newer series available on python.org, and extra installs that --clean would remove.
+{
+    newest_series="$(tail -1 "$OUT_SERIES" | cut -f1)"
+    newest_patch="$(tail -1 "$OUT_SERIES" | cut -f2)"
+    best_series=""; non_system=0
+    while IFS=$'\t' read -r h_ver h_exe h_mgr h_key h_series _; do
+        [[ -z "$h_ver" || "$h_mgr" == apple ]] && continue
+        (( non_system++ ))
+        if [[ -z "$best_series" ]] || version_is_newer "$h_series.0" "$best_series.0"; then best_series="$h_series"; fi
+    done < "$OUT_ALL"
+    if [[ -n "$newest_series" ]] && { [[ -z "$best_series" ]] || version_is_newer "$newest_series.0" "$best_series.0"; }; then
+        print_warning "Python $newest_patch is available (newer series than ${best_series:-any you have installed})."
+        print_info "Install it next to your current ones:  ${0:A} --install-latest"
+        print_info "Then keep only it (removes the others, except system ones):  ${0:A} --clean"
+    elif (( non_system > 1 )); then
+        print_info "Keep only the newest install (removes the others, except system ones):  ${0:A} --clean"
+    fi
+}
 
 if [[ ! -s "$OUT_TSV" ]]; then
     if (( ${OUTDATED_COUNT:-0} > 0 )); then

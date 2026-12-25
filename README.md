@@ -28,7 +28,7 @@
 | 🔄 [update_homebrew_packages.sh](mac/update_homebrew_packages.sh)   | Upgrades Homebrew (incl. self-updating casks), reports failures, auto-cleans.          |
 | 🧰 [update_standalone_tools.sh](mac/update_standalone_tools.sh)     | Updates tools installed outside Homebrew (codex, agy, rustup, uv tools).               |
 | 🟢 [manage_node_version.sh](mac/manage_node_version.sh)             | Updates Node.js via brew, pnpm, fnm, nvm, n, volta, asdf or mise, and verifies it.     |
-| 🐍 [manage_python_version.sh](mac/manage_python_version.sh)         | Detects every Python install (brew, pyenv, uv, conda, Xcode...), EOL status, updates.  |
+| 🐍 [manage_python_version.sh](mac/manage_python_version.sh)         | Detects every Python install and EOL status; updates, jumps series, installs, cleans.  |
 | 📦 [list_global_node_packages.sh](mac/list_global_node_packages.sh) | Audits global NPM and PNPM packages with versions and file paths.                      |
 | 🧹 [clean_residual_app_data.sh](mac/clean_residual_app_data.sh)     | Cleans orphaned app data, old versions, broken links, receipts, junk (never Downloads). |
 | ⚡ [manage_pnpm.sh](mac/manage_pnpm.sh)                             | Checks, updates, installs, or repairs PNPM safely.                                     |
@@ -77,7 +77,7 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
 ## 🚀 Usage Guide
 
-> 📌 **Note**: Scripts that modify your system always ask for confirmation first (`--yes` / `-Yes` to skip it). `manage_node_version`, `manage_python_version`, the cleanup scripts and the Windows application/driver scripts are read-only unless you pass an explicit flag (`--update` / `-Update` / `--clean` / `-Clean`); `manage_npm` and `manage_pnpm` (and their Windows versions) report and then **ask** before updating, so use `--check` / `-Check` for a strictly read-only run.
+> 📌 **Note**: Scripts that modify your system always ask for confirmation first (`--yes` / `-Yes` to skip it). `manage_node_version`, `manage_python_version`, the cleanup scripts and the Windows application/driver scripts are read-only unless you pass an explicit flag (`--update` / `-Update` / `--clean` / `-Clean`; for `manage_python_version` also `--jump` / `--install-latest`); `manage_npm` and `manage_pnpm` (and their Windows versions) report and then **ask** before updating, so use `--check` / `-Check` for a strictly read-only run.
 >
 > 📌 **Exit codes**: `manage_node_version`, `manage_npm` and `manage_pnpm` (macOS and Windows) exit with **10** when an update is available in read-only mode (`manage_python_version` also exits **10** when `--update` runs without confirmation and installs nothing), `0` when up to date, `1` on error and `2` on invalid usage. Update scripts that perform several operations (`clean_residual_app_data`, `update_homebrew_packages`, `update_standalone_tools`, `manage-application-updates.ps1`) exit with `1` if any operation failed.
 
@@ -162,6 +162,13 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 ./mac/manage_python_version.sh --jump latest --from 3.14
 ./mac/manage_python_version.sh --jump 3.15 --remove-old   # asks before deleting anything
 # If the manager's uninstall fails, nothing is deleted from disk.
+
+# Install the newest Python series next to the existing ones (nothing is removed)
+./mac/manage_python_version.sh --install-latest [--manager brew|pyenv|asdf|uv|mise] [--dry-run]
+
+# Remove every Python except the system ones (Apple/Xcode) and the newest installed one
+./mac/manage_python_version.sh --clean --dry-run   # preview; python.org/conda installs are listed, never removed
+./mac/manage_python_version.sh --clean             # asks before deleting (--yes skips the prompt)
 
 # Check/Repair NPM or PNPM
 ./mac/manage_pnpm.sh --check   # exit status 10 = update available (also for manage_node_version.sh without --update)
