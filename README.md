@@ -39,7 +39,7 @@
 | Script                                                                  | Description                                                                                  |
 | :---------------------------------------------------------------------- | :------------------------------------------------------------------------------------------- |
 | 🛒 [manage-application-updates.ps1](win/manage-application-updates.ps1) | Consolidated Winget, Microsoft Store, and NPM app update check.                              |
-| 🚗 [manage-driver-updates.ps1](win/manage-driver-updates.ps1)           | Queries Windows Update COM API for outdated hardware drivers.                                |
+| 🚗 [manage-driver-updates.ps1](win/manage-driver-updates.ps1)           | Checks Windows Update and, on Dell/Alienware, Dell's catalog for drivers, BIOS and apps.     |
 | 🟢 [manage-node-version.ps1](win/manage-node-version.ps1)               | Reports active Node.js release and updates via detected manager or official installer.       |
 | 📦 [list-global-node-packages.ps1](win/list-global-node-packages.ps1)   | Lists globally installed NPM and PNPM packages cleanly.                                      |
 | ⚡ [manage-pnpm.ps1](win/manage-pnpm.ps1)                               | Controls PNPM installation and updates without mixed methods.                                |
@@ -66,6 +66,7 @@ chmod +x mac/*.sh
 - **PowerShell**: Windows PowerShell 5.1 or PowerShell 7+.
 - **Package Managers**: `winget` for Windows application management.
 - **Privileges**: Normal user privileges for audits. Elevation prompt occurs only upon explicit driver update installation.
+- **Dell / Alienware**: `manage-driver-updates.ps1` also reads the official catalog from `downloads.dell.com` (the service tag is not sent; it is only used to print your support page link). Only newer versions are offered, installers must match the catalog SHA256 and carry a Dell signature, and Dell applications are updated only if already installed. BIOS/firmware updates require the charger and their own confirmation, even with `-Yes`. SSD firmware and other vendors' catalogs are not covered.
 
 If script execution is blocked on Windows, enable local script execution for the current user:
 
@@ -196,7 +197,7 @@ powershell -NoProfile -File .\win\manage-application-updates.ps1 -ShowUntracked
 # Skip apps with an unknown installed version (included by default)
 powershell -NoProfile -File .\win\manage-application-updates.ps1 -ExcludeUnknown
 
-# Query available driver updates via Windows Update COM API
+# Query driver updates (Windows Update; plus BIOS and Dell apps on Dell/Alienware)
 powershell -NoProfile -File .\win\manage-driver-updates.ps1 -ListDevices
 
 # Node.js, NPM, and PNPM status audit (Read-only)
