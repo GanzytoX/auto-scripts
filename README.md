@@ -25,6 +25,7 @@
 | 📋 [get_system_info.sh](mac/get_system_info.sh)                     | Hardware, display Hz, battery, disk, network, security, auto-detected dev tools.       |
 | 🍺 [list_homebrew_inventory.sh](mac/list_homebrew_inventory.sh)     | Lists all Homebrew formulae, casks, taps, and services configured.                     |
 | 🧾 [list_installed_software.sh](mac/list_installed_software.sh)     | Audits user-installed apps, Homebrew packages, PATH entries, executables, and receipts. |
+| 🔎 [check_application_updates.sh](mac/check_application_updates.sh) | Read-only: lists pending updates for Homebrew, other apps, App Store, macOS, npm/pnpm. |
 | 🔄 [update_homebrew_packages.sh](mac/update_homebrew_packages.sh)   | Upgrades Homebrew (incl. self-updating casks), reports failures, auto-cleans.          |
 | 🧰 [update_standalone_tools.sh](mac/update_standalone_tools.sh)     | Updates tools installed outside Homebrew (codex, agy, rustup, uv tools).               |
 | 🟢 [manage_node_version.sh](mac/manage_node_version.sh)             | Updates Node.js via brew, pnpm, fnm, nvm, n, volta, asdf or mise, and verifies it.     |
@@ -54,7 +55,7 @@
 ### 🍎 macOS Setup
 
 - **Shell**: Zsh (default on macOS).
-- **Dependencies**: `curl`. Individual utilities utilize `brew`, `node`, `python3`, or `pnpm` if available on PATH.
+- **Dependencies**: `curl`. Individual utilities utilize `brew`, `node`, `python3`, or `pnpm` if available on PATH. `check_application_updates.sh` also needs `python3` and optionally `mas` (`brew install mas`) to check Mac App Store apps.
 
 ```zsh
 # Make scripts executable
@@ -135,6 +136,11 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 <summary><b>Package & Runtime Updates</b></summary>
 
 ```zsh
+# List which apps/packages have updates (Homebrew, other apps, App Store, macOS, npm/pnpm).
+# Read-only: never installs anything. Exit status 10 = updates available.
+./mac/check_application_updates.sh
+./mac/check_application_updates.sh --show-untracked   # also list apps that cannot be checked
+
 # Dry-run Homebrew update check
 ./mac/update_homebrew_packages.sh --dry-run
 
